@@ -55,6 +55,7 @@ jobs:
           New-Item -ItemType Directory -Force "$out/bin", "$out/scripts" | Out-Null
           Copy-Item target/release/sensed.exe, target/release/sensed-run.exe, target/release/sensed-tray.exe "$out/bin/"
           Copy-Item scripts/install-windows.ps1 "$out/scripts/"
+          Copy-Item scripts/install.cmd "$out/install.cmd"
           Copy-Item -Recurse examples, docs, README.md, LICENSE, THIRD_PARTY_NOTICES.md "$out/"
           Compress-Archive -Path $out -DestinationPath "dist/$pkg.zip" -Force
           $hash = (Get-FileHash -Algorithm SHA256 "dist/$pkg.zip").Hash.ToLower()

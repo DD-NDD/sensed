@@ -36,12 +36,10 @@ source or an extracted release archive):
 ```
 
 ### Windows
-See [docs/WINDOWS.md](docs/WINDOWS.md) for prerequisites (`usbip-win2` driver,
-optional `HidHide`). Extract the release `.zip` and run:
-
-```powershell
-.\scripts\install-windows.ps1
-```
+Extract the release `.zip` and **double-click `install.cmd`** — it installs
+`sensed`, automatically sets up `usbip-win2` (virtual DualSense driver) and
+`HidHide` (prevents double input), and launches the tray icon. See
+[docs/WINDOWS.md](docs/WINDOWS.md) for details.
 
 ## Documentation
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — technical architecture, crates, DSP pipeline, and dev checks

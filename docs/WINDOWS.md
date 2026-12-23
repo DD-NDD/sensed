@@ -26,23 +26,28 @@ Because Windows has no built-in `/dev/uhid`, `sensed` hosts a clean-room
 2. **Recommended — `HidHide`**: hide your physical Xbox/XInput controller from
    games so they only see the virtual DualSense (no double input).
 
-## Install (from Release `.zip`)
+## Install (1-Click from Release `.zip`)
 1. Download `sensed-<version>-x86_64-pc-windows-msvc.zip` from GitHub Releases
    and extract it.
-2. Open PowerShell in the extracted folder and run:
-   ```powershell
-   .\scripts\install-windows.ps1
-   ```
-3. Verify drivers and controller detection:
-   ```powershell
-   & "$env:LOCALAPPDATA\sensed\bin\sensed.exe" diagnose
-   ```
-4. Launch the tray icon (it also runs automatically at login):
-   ```powershell
-   & "$env:LOCALAPPDATA\sensed\bin\sensed-tray.exe"
-   ```
-   Right-click (or left-click) the tray icon and choose **Start** to launch the
-   background daemon.
+2. **Double-click `install.cmd`** (or run `.\scripts\install-windows.ps1` in
+   PowerShell). It automatically:
+   - Installs `sensed.exe`, `sensed-run.exe`, and `sensed-tray.exe` to
+     `%LOCALAPPDATA%\sensed\bin` (with default config in `%APPDATA%\sensed`).
+   - Checks and auto-installs **`usbip-win2`** (required signed virtual USB
+     DualSense driver) and **`HidHide`** (recommended to prevent double input)
+     via `winget` — with direct GitHub Releases fallback if `winget` is missing.
+   - Adds a Startup shortcut and launches `sensed-tray.exe`.
+3. *(If a new driver was installed, reboot once if Windows prompts.)*
+4. Click the **`sensed`** icon in the system tray (bottom-right) and choose
+   **Start**.
+
+### Optional Installer Flags
+```powershell
+.\scripts\install-windows.ps1 -SkipHidHide         # Skip HidHide
+.\scripts\install-windows.ps1 -SkipDrivers         # Binaries only
+.\scripts\install-windows.ps1 -NoStartupShortcut   # Do not auto-start on login
+.\scripts\install-windows.ps1 -NoLaunch            # Do not launch tray immediately
+```
 
 ## Manual / Diagnostic Usage
 ```powershell
