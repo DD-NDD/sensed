@@ -25,7 +25,7 @@ use sensed_hid::{
 use sensed_profiles::{
     HapticsProfile, ProfileSource, ProfileStore, scan_proc_for_profile, validate_profile_slug,
 };
-use sensed_proto::dualsense::{DualSenseInputState, parse_output_report};
+use sensed_proto::dualsense::parse_output_report;
 use sensed_proto::trigger_effects::{
     TriggerEffect, TriggerRenderer, TriggerTuning, decode_trigger_block,
 };
@@ -35,7 +35,7 @@ use sensed_uhid::usbip::{
     USBIP_BUSID, USBIP_DEFAULT_PORT, UsbipBackend, attach_local_usbip, find_usbip_exe,
 };
 use serde::Serialize;
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -275,7 +275,7 @@ struct ActiveTestPulse {
 }
 
 impl ActiveTestPulse {
-    fn sample(&self, now: Instant) -> Option<(u8, u8, [i16; 16], [i16; 16])> {
+    fn sample(&self, now: Instant) -> Option<(u8, u8, [i8; 16], [i8; 16])> {
         let elapsed = now.saturating_duration_since(self.started);
         if elapsed >= self.duration {
             return None;
@@ -292,9 +292,9 @@ impl ActiveTestPulse {
             self.target,
             HapticsTestTarget::Trigger | HapticsTestTarget::All
         ) {
-            [40_i16; 16]
+            [40_i8; 16]
         } else {
-            [0_i16; 16]
+            [0_i8; 16]
         };
         Some((grip, grip, trig, trig))
     }
@@ -594,8 +594,9 @@ fn rgb_backup_path() -> PathBuf {
 
 fn parse_policy(s: &str) -> DualPolicy {
     match s {
-        "weighted" => DualPolicy::Weighted,
-        "max" => DualPolicy::Max,
+        "mix" => DualPolicy::Mix,
+        "weighted_mix" => DualPolicy::WeightedMix,
+        "firmware" => DualPolicy::Firmware,
         _ => DualPolicy::Priority,
     }
 }
