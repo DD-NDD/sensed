@@ -268,7 +268,7 @@ fn query_hid_info(path_wide: &[u16]) -> Option<(u16, u16, u16, u16, String)> {
     if !unsafe { HidD_GetAttributes(h, &raw mut attrs) } {
         return None;
     }
-    let mut preparsed = null_mut();
+    let mut preparsed = 0_isize;
     let mut usage_page = 0_u16;
     let mut usage = 0_u16;
     if unsafe { HidD_GetPreparsedData(h, &raw mut preparsed) } {
@@ -307,7 +307,7 @@ fn enumerate_hid_paths() -> Vec<Vec<u16>> {
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         )
     };
-    if dev_info == INVALID_HANDLE_VALUE || dev_info.is_null() {
+    if dev_info == -1 || dev_info == 0 {
         return Vec::new();
     }
     let mut out = Vec::new();

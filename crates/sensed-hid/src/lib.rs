@@ -33,7 +33,6 @@ use sensed_proto::lighting::{
     parse_lighting_ram, parse_ram_block, parse_ram_commit, parse_ram_info, ram_crc32,
     ram_reply_payload,
 };
-#[cfg(unix)]
 use std::fs;
 use std::io;
 #[cfg(unix)]
