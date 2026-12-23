@@ -23,10 +23,12 @@ use sensed_core::{
 };
 use sensed_proto::flydigi_v3::{
     CMD_RAM_READ, CMD_RAM_WRITE, DEVICE_TYPE_APEX6_PRO, FEATURE_GRIP_HAPTICS, FEATURE_IMU,
-    FEATURE_TRIGGER_HAPTICS, PRODUCT_ID, RAM_LIGHTING_ID, REPORT_LEN, VENDOR_ID, VENDOR_USAGE_PAGE,
-    build_get_info, build_motor_disable, build_motor_enable, build_realtime_motor,
-    build_set_raw_routing, build_trigger_enable, parse_device_info, parse_operator_motion,
+    FEATURE_TRIGGER_HAPTICS, RAM_LIGHTING_ID, REPORT_LEN, build_get_info, build_motor_disable,
+    build_motor_enable, build_realtime_motor, build_set_raw_routing, build_trigger_enable,
+    parse_device_info, parse_operator_motion,
 };
+#[cfg(any(unix, test))]
+use sensed_proto::flydigi_v3::{PRODUCT_ID, VENDOR_ID, VENDOR_USAGE_PAGE};
 use sensed_proto::lighting::{
     RAM_CHUNK_SIZE, build_ram_info_request, build_ram_read_request, build_ram_write_abort,
     build_ram_write_begin, build_ram_write_chunk, build_ram_write_commit, build_solid_lighting_ram,
@@ -39,9 +41,7 @@ use std::io;
 use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(unix)]
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// Enumerated vendor HID interface candidate.
