@@ -95,7 +95,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the background daemon (USB/IP virtual DualSense, HID actors, XInput, IPC).
+    /// Run the background daemon (USB/IP virtual `DualSense`, HID actors, `XInput`, IPC).
     Daemon {
         /// Path to `config.toml` (built-in defaults used if missing).
         #[arg(long)]
@@ -735,7 +735,7 @@ fn build_snapshot(
 
 fn run_daemon(
     config_path: &Path,
-    initial_profile: Option<String>,
+    initial_profile: Option<&str>,
     usbip_port: u16,
     no_audio: bool,
     no_attach: bool,
@@ -803,7 +803,7 @@ fn run_daemon(
     }
     let mut virtual_pad = VirtualDualSense::create(usbip_backend, mac)?;
 
-    let (init_slug, init_prof, init_source) = store.resolve(initial_profile.as_deref(), None, None);
+    let (init_slug, init_prof, init_source) = store.resolve(initial_profile, None, None);
     let init_snap = build_snapshot(
         None,
         init_slug,
@@ -820,7 +820,7 @@ fn run_daemon(
         store.config.auto_switch.enabled,
     );
     let ipc_state = Arc::new(Mutex::new(IpcState {
-        manual: initial_profile.clone(),
+        manual: initial_profile.map(str::to_owned),
         wrapper_pin: None,
         max_rgb_override: None,
         rgb_enabled_override: None,
@@ -1175,7 +1175,7 @@ pub fn main() -> io::Result<()> {
             no_attach,
         } => {
             let path = config.unwrap_or_else(default_config_path);
-            run_daemon(&path, profile, usbip_port, no_audio, no_attach)
+            run_daemon(&path, profile.as_deref(), usbip_port, no_audio, no_attach)
         }
         Commands::List => {
             let cands = discover_apex6_candidates();
