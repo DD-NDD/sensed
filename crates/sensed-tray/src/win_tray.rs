@@ -94,7 +94,7 @@ fn send_pipe(cmd: &str) -> Option<String> {
             null_mut(),
         )
     };
-    let mut buf = [0_u8; 65_536];
+    let mut buf = vec![0_u8; 65_536];
     let mut read_n: u32 = 0;
     if ok != 0 {
         let _ = unsafe {
@@ -142,14 +142,19 @@ fn build_hicon(visual: IconVisualState) -> HICON {
     let size = 32_i32;
     let argb = render_icon_size(visual, size);
     let mut bgra = vec![0_u8; argb.len()];
-    for (src, dst) in argb.chunks_exact(4).zip(bgra.chunks_exact_mut(4)) {
+    for (src, dst) in argb
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
+    {
         // [A, R, G, B] -> [B, G, R, A]
         dst[0] = src[3];
         dst[1] = src[2];
         dst[2] = src[1];
         dst[3] = src[0];
     }
-    let mask_bytes = vec![0_u8; 128];
+    let mask_bytes = [0_u8; 128];
     let color_bmp = unsafe { CreateBitmap(size, size, 1, 32, bgra.as_ptr().cast::<c_void>()) };
     let mask_bmp = unsafe { CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr().cast::<c_void>()) };
     let info = ICONINFO {

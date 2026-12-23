@@ -5,6 +5,7 @@
 //! and colorblind-safe 4-corner geometric badges.
 
 /// Icon sizes emitted in `org.kde.StatusNotifierItem::IconPixmap`.
+#[cfg(any(unix, test))]
 pub const ICON_SIZES: [i32; 4] = [22, 32, 48, 64];
 
 /// Primary status driving base circle color and bottom-right badge.
@@ -68,6 +69,7 @@ impl Default for IconVisualState {
 
 impl IconVisualState {
     /// Returns `true` if SNI `Status` should be `"NeedsAttention"`.
+    #[cfg(any(unix, test))]
     #[must_use]
     pub const fn needs_attention(self) -> bool {
         matches!(
@@ -78,6 +80,7 @@ impl IconVisualState {
 }
 
 /// Generates all 4 standard `HiDPI` ARGB32 pixmaps (`22, 32, 48, 64`).
+#[cfg(any(unix, test))]
 #[must_use]
 pub fn render_icon_pixmap_set(visual: IconVisualState) -> Vec<(i32, i32, Vec<u8>)> {
     ICON_SIZES

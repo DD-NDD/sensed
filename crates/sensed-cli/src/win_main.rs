@@ -364,7 +364,7 @@ fn send_ipc(cmd: &str) -> io::Result<String> {
             null_mut(),
         )
     };
-    let mut buf = [0_u8; 65_536];
+    let mut buf = vec![0_u8; 65_536];
     let mut read_n: u32 = 0;
     if ok != 0 {
         let _ = unsafe {
