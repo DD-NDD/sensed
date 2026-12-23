@@ -1,0 +1,33 @@
+[package]
+name = "sensed-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "sensed"
+path = "src/main.rs"
+
+[[bin]]
+name = "sensed-run"
+path = "src/run.rs"
+
+[dependencies]
+clap.workspace = true
+libc.workspace = true
+rustix.workspace = true
+sensed-audio.workspace = true
+sensed-core.workspace = true
+sensed-dsp.workspace = true
+sensed-hid.workspace = true
+sensed-profiles.workspace = true
+sensed-proto.workspace = true
+sensed-uhid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

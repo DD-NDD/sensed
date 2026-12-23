@@ -1,0 +1,12 @@
+[Unit]
+Description=sensed (DualSense Feedback Bridge for Linux)
+After=pipewire.service pipewire-pulse.service wireplumber.service graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sensed daemon --config %h/.config/sensed/config.toml
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

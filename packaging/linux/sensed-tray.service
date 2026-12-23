@@ -1,0 +1,13 @@
+[Unit]
+Description=sensed-tray (KDE/freedesktop StatusNotifierItem tray icon for sensed)
+After=graphical-session.target sensed.service
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sensed-tray
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=graphical-session.target

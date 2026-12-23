@@ -1,0 +1,44 @@
+[general]
+active_default_profile = "default"
+status_json_path = "${XDG_CACHE_HOME}/sensed/status.json"
+
+[audio]
+enabled = true
+sink_name = "sensed_dualsense_audio"
+watchdog_interval_ms = 2000
+
+[haptics]
+dual_policy = "weighted_mix"
+aim_feedback_scale = 0.0
+deep_feedback_scale = 1.0
+weapon_snap_scale = 1.4
+grip_trigger_duck = 1.0
+rms_target = 65.0
+mix_rumble_with_pcm = true
+pcm_scale = 1.0
+rumble_scale = 1.0
+rumble_texture = true
+rumble_gamma = 0.5
+rumble_texture_hold_ms = 80.0
+auto_gain = true
+auto_gain_min = 0.5
+auto_gain_max = 4.0
+auto_gain_target_ratio = 0.55
+soft_knee_limiter = true
+
+[rgb]
+enabled = true
+min_interval_ms = 1500
+color_tolerance = 12
+max_rgb_writes = 3000
+
+[gyro]
+mode = "passthrough"
+sensitivity = 1.0
+deadzone_dps = 1.5
+
+[auto_switch]
+enabled = true
+scan_interval_ms = 1000
+enter_debounce_ms = 1500
+exit_debounce_ms = 2000

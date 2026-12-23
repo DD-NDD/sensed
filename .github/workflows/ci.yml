@@ -1,0 +1,38 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check
+        run: cargo fmt --all -- --check
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit tests
+        run: cargo test --workspace
+      - name: License check
+        run: |
+          test -f LICENSE
+          grep -q "MIT License" LICENSE
+          grep -q 'license = "MIT"' Cargo.toml
+
+  check-windows-portable:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Clippy (portable crates)
+        run: cargo clippy -p sensed-core -p sensed-proto -p sensed-dsp -p sensed-profiles --all-targets -- -D warnings
+      - name: Unit tests (portable crates)
+        run: cargo test -p sensed-core -p sensed-proto -p sensed-dsp -p sensed-profiles

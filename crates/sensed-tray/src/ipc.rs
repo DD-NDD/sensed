@@ -1,0 +1,295 @@
+//! Minimal async IPC client and icon/tooltip helpers for `sensed-tray`.
+
+use crate::icon::{IconVisualState, PrimaryState, ProfileBadge};
+use serde::Deserialize;
+use std::io;
+use std::path::PathBuf;
+use std::process::Command;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+
+/// Minimal unsupported gamepad entry from `StatusSnapshot`.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+pub struct UnsupportedDevice {
+    #[serde(default)]
+    pub vid: String,
+    #[serde(default)]
+    pub pid: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+/// Subset of `sensed`'s JSON status snapshot relevant to gamers.
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct DaemonStatus {
+    #[serde(default)]
+    pub phase: String,
+    #[serde(default)]
+    pub active_profile: String,
+    #[serde(default)]
+    pub profile_source: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub connection: String,
+    #[serde(default)]
+    pub battery_percent: Option<u8>,
+    #[serde(default)]
+    pub charging_state: Option<String>,
+    #[serde(default)]
+    pub audio_sink_ready: bool,
+    #[serde(default)]
+    pub audio_capture_alive: bool,
+    #[serde(default)]
+    pub rgb_state: String,
+    #[serde(default)]
+    pub unsupported_devices: Vec<UnsupportedDevice>,
+    #[serde(default)]
+    pub profiles: Option<Vec<String>>,
+}
+
+/// Combined live snapshot polled every 2 seconds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PolledState {
+    /// Derived icon visual state.
+    pub visual: IconVisualState,
+    /// Parsed daemon status when IPC is reachable.
+    pub status: Option<DaemonStatus>,
+    /// Loaded profile slugs.
+    pub profiles: Vec<String>,
+}
+
+/// Resolves the `sensed` Unix IPC socket path.
+#[must_use]
+pub fn ipc_socket_path() -> PathBuf {
+    if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
+        && !rt.is_empty()
+    {
+        return PathBuf::from(rt).join("sensed").join("control.sock");
+    }
+    let uid = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find_map(|l| l.strip_prefix("Uid:"))
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "0".to_owned());
+    PathBuf::from(format!("/tmp/sensed-{uid}/control.sock"))
+}
+
+/// Sends one single-line IPC command asynchronously with timeout and bounded read.
+///
+/// # Errors
+/// Returns an `io::Error` if the daemon is unreachable or times out.
+pub async fn send_ipc_timeout(cmd: &str, timeout_ms: u64) -> io::Result<String> {
+    tokio::time::timeout(Duration::from_millis(timeout_ms), async {
+        let mut stream = UnixStream::connect(ipc_socket_path()).await?;
+        stream.write_all(cmd.as_bytes()).await?;
+        stream.write_all(b"\n").await?;
+        stream.flush().await?;
+        let mut reader = BufReader::new(stream).take(65_536);
+        let mut line = String::new();
+        let _ = reader.read_line(&mut line).await?;
+        Ok(line.trim().to_owned())
+    })
+    .await
+    .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ipc timeout"))?
+}
+
+/// Sends an IPC command with standard 500 ms timeout.
+///
+/// # Errors
+/// Returns an `io::Error` on failure or timeout.
+pub async fn send_ipc(cmd: &str) -> io::Result<String> {
+    send_ipc_timeout(cmd, 500).await
+}
+
+/// Derives the icon visual state from daemon status.
+#[must_use]
+pub fn derive_icon_state(status: Option<&DaemonStatus>) -> IconVisualState {
+    let Some(st) = status else {
+        return IconVisualState::default();
+    };
+    let profile_badge = match st.profile_source.as_str() {
+        "manual" => ProfileBadge::Manual,
+        "auto" | "wrapper_pin" => ProfileBadge::AutoGame,
+        _ => ProfileBadge::None,
+    };
+    let primary = if st.phase == "running" {
+        if !st.audio_sink_ready || !st.audio_capture_alive {
+            PrimaryState::Degraded
+        } else if st
+            .battery_percent
+            .is_some_and(|p| p <= 15 && st.charging_state.as_deref() != Some("charging"))
+            && st.charging_state.as_deref() != Some("full")
+        {
+            PrimaryState::LowBattery
+        } else if st.charging_state.as_deref() == Some("charging") {
+            PrimaryState::Charging { full: false }
+        } else if st.charging_state.as_deref() == Some("full") {
+            PrimaryState::Charging { full: true }
+        } else if st.connection == "wired" {
+            PrimaryState::RunningWired
+        } else {
+            PrimaryState::RunningWireless {
+                battery_pct: st.battery_percent,
+            }
+        }
+    } else if !st.unsupported_devices.is_empty() {
+        PrimaryState::UnsupportedDetected
+    } else {
+        PrimaryState::Waiting
+    };
+
+    IconVisualState {
+        primary,
+        profile_badge,
+        rgb_issue: false,
+    }
+}
+
+/// Polls daemon state in a single round-trip (`status.get --with-profiles`).
+pub async fn poll_state(timeout_ms: u64) -> PolledState {
+    let Ok(raw) = send_ipc_timeout("status.get --with-profiles", timeout_ms).await else {
+        return PolledState::default();
+    };
+    let status = serde_json::from_str::<DaemonStatus>(&raw).ok();
+    let profiles = if let Some(list) = status.as_ref().and_then(|s| s.profiles.clone()) {
+        list
+    } else {
+        send_ipc_timeout("profile.list", timeout_ms)
+            .await
+            .map_or_else(
+                |_| Vec::new(),
+                |s| {
+                    s.split(',')
+                        .filter(|item| !item.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                },
+            )
+    };
+    let visual = derive_icon_state(status.as_ref());
+    PolledState {
+        visual,
+        status,
+        profiles,
+    }
+}
+
+/// Strips parenthesized firmware/feature metadata from the hardware model string.
+#[must_use]
+pub fn short_model_name(model: &str) -> &str {
+    let trimmed = model.trim();
+    if trimmed.is_empty() {
+        return "Controller";
+    }
+    trimmed
+        .split_once(" (")
+        .map_or(trimmed, |(prefix, _)| prefix.trim())
+}
+
+/// Formats a compact gamer-friendly header line (`APEX 6 Pro · Wireless · 80%`).
+#[must_use]
+pub fn format_header(status: Option<&DaemonStatus>) -> String {
+    match status {
+        Some(st) if st.phase == "running" && (!st.audio_sink_ready || !st.audio_capture_alive) => {
+            format!("{} · Audio Issue", short_model_name(&st.model))
+        }
+        Some(st) if st.phase == "running" => {
+            let conn = if st.connection == "wired" {
+                "Wired"
+            } else {
+                "Wireless"
+            };
+            let bat = st.battery_percent.map_or_else(String::new, |p| {
+                let chg = match st.charging_state.as_deref() {
+                    Some("charging") => " ⚡",
+                    Some("full") => " Full",
+                    _ => "",
+                };
+                format!(" · {p}%{chg}")
+            });
+            format!("{} · {conn}{bat}", short_model_name(&st.model))
+        }
+        Some(st) => {
+            if let Some(u) = st.unsupported_devices.first() {
+                format!("Unsupported: {} ({}:{})", u.name, u.vid, u.pid)
+            } else {
+                "Waiting for controller…".to_owned()
+            }
+        }
+        None => "sensed Stopped".to_owned(),
+    }
+}
+
+/// Builds a short 2-line tooltip `(title, body)`.
+#[must_use]
+pub fn format_tooltip(state: &PolledState) -> (String, String) {
+    let title = format_header(state.status.as_ref());
+    let body = match state.status.as_ref() {
+        Some(st) if st.phase == "running" => {
+            format!("Profile: {} ({})", st.active_profile, st.profile_source)
+        }
+        Some(_) => "Connect or wake controller".to_owned(),
+        None => "Click to start sensed".to_owned(),
+    };
+    (title, body)
+}
+
+/// Starts `sensed.service`.
+pub fn start_sensed_guarded() -> bool {
+    let _ = Command::new("systemctl")
+        .args(["--user", "start", "sensed.service"])
+        .spawn();
+    true
+}
+
+/// Runs `systemctl --user <verb> sensed.service`.
+pub fn run_systemctl(verb: &str) {
+    let _ = Command::new("systemctl")
+        .args(["--user", verb, "sensed.service"])
+        .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn derive_state_and_header_are_concise_and_clear() {
+        let running = DaemonStatus {
+            phase: "running".to_owned(),
+            model: "Flydigi APEX 6 Pro (k6, DeviceType 150)".to_owned(),
+            connection: "wireless".to_owned(),
+            battery_percent: Some(80),
+            charging_state: Some("discharging".to_owned()),
+            audio_sink_ready: true,
+            audio_capture_alive: true,
+            active_profile: "action-shooter".to_owned(),
+            profile_source: "auto".to_owned(),
+            ..DaemonStatus::default()
+        };
+        assert_eq!(
+            format_header(Some(&running)),
+            "Flydigi APEX 6 Pro · Wireless · 80%"
+        );
+
+        let degraded = DaemonStatus {
+            audio_capture_alive: false,
+            ..running
+        };
+        assert_eq!(
+            derive_icon_state(Some(&degraded)).primary,
+            PrimaryState::Degraded
+        );
+        assert_eq!(
+            format_header(Some(&degraded)),
+            "Flydigi APEX 6 Pro · Audio Issue"
+        );
+    }
+}

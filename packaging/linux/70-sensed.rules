@@ -1,0 +1,6 @@
+# Flydigi APEX 6 Pro vendor HID interfaces
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="37d7", ATTRS{idProduct}=="2502", TAG+="uaccess"
+# Allow unprivileged creation of virtual DualSense devices
+KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
+# Grant hidraw access strictly to sensed's virtual DualSense node
+SUBSYSTEM=="hidraw", KERNELS=="0003:054C:0CE6.*", ATTRS{uevent}=="*HID_PHYS=sensed/input0*", TAG+="uaccess"
