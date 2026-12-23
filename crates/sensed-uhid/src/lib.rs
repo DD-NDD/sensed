@@ -13,25 +13,40 @@ use sensed_proto::hid_descriptor::{
 };
 #[cfg(unix)]
 use std::fs;
+use std::io;
+#[cfg(any(unix, test))]
+use std::io::Read;
 #[cfg(unix)]
 use std::io::Write;
-use std::io::{self, Read};
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Instant;
 
+#[cfg(any(unix, test))]
 const UHID_CREATE2: u32 = 11;
+#[cfg(unix)]
 const UHID_DESTROY: u32 = 1;
+#[cfg(any(unix, test))]
 const UHID_START: u32 = 2;
+#[cfg(any(unix, test))]
 const UHID_STOP: u32 = 3;
+#[cfg(any(unix, test))]
 const UHID_OUTPUT: u32 = 6;
+#[cfg(any(unix, test))]
 const UHID_GET_REPORT: u32 = 9;
+#[cfg(any(unix, test))]
 const UHID_GET_REPORT_REPLY: u32 = 10;
+#[cfg(unix)]
 const UHID_INPUT2: u32 = 12;
+#[cfg(any(unix, test))]
 const UHID_SET_REPORT: u32 = 13;
+#[cfg(any(unix, test))]
 const UHID_SET_REPORT_REPLY: u32 = 14;
+#[cfg(any(unix, test))]
 const UHID_DATA_MAX: usize = 4096;
+#[cfg(any(unix, test))]
 const UHID_OUTPUT_REPORT: u8 = 1;
+#[cfg(any(unix, test))]
 const UHID_EVENT_SIZE: usize = 4380;
 const EIO_ERR: u16 = 5;
 
@@ -133,6 +148,7 @@ pub fn build_feature_reply(report_num: u8, mac: [u8; 6]) -> Option<Vec<u8>> {
     }
 }
 
+#[cfg(any(unix, test))]
 fn encode_create2_event(name: &str, descriptor: &[u8]) -> Vec<u8> {
     // Exact `struct uhid_event` layout (`4380` bytes on Linux).
     let mut ev = vec![0_u8; UHID_EVENT_SIZE];
@@ -152,6 +168,7 @@ fn encode_create2_event(name: &str, descriptor: &[u8]) -> Vec<u8> {
     ev
 }
 
+#[cfg(unix)]
 fn encode_input2_event(report: &[u8; 64]) -> [u8; 6 + 64] {
     let mut ev = [0_u8; 6 + 64];
     ev[0..4].copy_from_slice(&UHID_INPUT2.to_le_bytes());
@@ -160,6 +177,7 @@ fn encode_input2_event(report: &[u8; 64]) -> [u8; 6 + 64] {
     ev
 }
 
+#[cfg(any(unix, test))]
 fn encode_get_report_reply(id: u32, err: u16, data: &[u8]) -> Vec<u8> {
     let len = data.len().min(UHID_DATA_MAX);
     let mut ev = vec![0_u8; 12 + len];
@@ -172,6 +190,7 @@ fn encode_get_report_reply(id: u32, err: u16, data: &[u8]) -> Vec<u8> {
     ev
 }
 
+#[cfg(any(unix, test))]
 fn encode_set_report_reply(id: u32, err: u16) -> [u8; 10] {
     let mut ev = [0_u8; 10];
     ev[0..4].copy_from_slice(&UHID_SET_REPORT_REPLY.to_le_bytes());
@@ -180,6 +199,7 @@ fn encode_set_report_reply(id: u32, err: u16) -> [u8; 10] {
     ev
 }
 
+#[cfg(any(unix, test))]
 fn decode_uhid_event(buf: &[u8]) -> Option<UhidEvent> {
     let n = buf.len();
     if n < 4 {
@@ -219,6 +239,7 @@ fn decode_uhid_event(buf: &[u8]) -> Option<UhidEvent> {
     }
 }
 
+#[cfg(any(unix, test))]
 fn poll_event_from_reader<R: Read>(reader: &mut R) -> io::Result<Option<UhidEvent>> {
     let mut buf = vec![0_u8; UHID_EVENT_SIZE];
     let n = match reader.read(&mut buf) {

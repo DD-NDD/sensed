@@ -156,7 +156,7 @@ impl HidTransport for WindowsHidTransport {
         let mut ov: OVERLAPPED = unsafe { zeroed() };
         ov.hEvent = self.write_event.0;
         let mut written: u32 = 0;
-        let len = u32::try_from(report.len()).unwrap_or(REPORT_LEN as u32);
+        let len = u32::try_from(report.len()).unwrap_or(33);
         // SAFETY: `report` and `ov` stay valid until `GetOverlappedResult` completes.
         let ok = unsafe {
             WriteFile(
@@ -491,13 +491,15 @@ impl WindowsXInputReader {
                 let changed = xi.dwPacketNumber != self.last_packet;
                 self.last_packet = xi.dwPacketNumber;
                 let g = xi.Gamepad;
-                let mut next = DualSenseInputState::default();
-                next.lx = xinput_axis_to_u8(g.sThumbLX, false);
-                next.ly = xinput_axis_to_u8(g.sThumbLY, true);
-                next.rx = xinput_axis_to_u8(g.sThumbRX, false);
-                next.ry = xinput_axis_to_u8(g.sThumbRY, true);
-                next.l2 = g.bLeftTrigger;
-                next.r2 = g.bRightTrigger;
+                let mut next = DualSenseInputState {
+                    lx: xinput_axis_to_u8(g.sThumbLX, false),
+                    ly: xinput_axis_to_u8(g.sThumbLY, true),
+                    rx: xinput_axis_to_u8(g.sThumbRX, false),
+                    ry: xinput_axis_to_u8(g.sThumbRY, true),
+                    l2: g.bLeftTrigger,
+                    r2: g.bRightTrigger,
+                    ..DualSenseInputState::default()
+                };
                 let b = g.wButtons;
                 next.cross = (b & XINPUT_GAMEPAD_A) != 0;
                 next.circle = (b & XINPUT_GAMEPAD_B) != 0;

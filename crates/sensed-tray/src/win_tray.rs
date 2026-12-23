@@ -149,7 +149,7 @@ fn build_hicon(visual: IconVisualState) -> HICON {
         dst[2] = src[1];
         dst[3] = src[0];
     }
-    let mask_bytes = vec![0_u8; (size * size / 8) as usize];
+    let mask_bytes = vec![0_u8; 128];
     let color_bmp = unsafe { CreateBitmap(size, size, 1, 32, bgra.as_ptr().cast::<c_void>()) };
     let mask_bmp = unsafe { CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr().cast::<c_void>()) };
     let info = ICONINFO {
