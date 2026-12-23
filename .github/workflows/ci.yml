@@ -25,14 +25,14 @@ jobs:
           grep -q "MIT License" LICENSE
           grep -q 'license = "MIT"' Cargo.toml
 
-  check-windows-portable:
+  check-windows:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - name: Clippy (portable crates)
-        run: cargo clippy -p sensed-core -p sensed-proto -p sensed-dsp -p sensed-profiles --all-targets -- -D warnings
-      - name: Unit tests (portable crates)
-        run: cargo test -p sensed-core -p sensed-proto -p sensed-dsp -p sensed-profiles
+      - name: Clippy (full workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Unit tests (full workspace)
+        run: cargo test --workspace

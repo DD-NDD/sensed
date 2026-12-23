@@ -554,6 +554,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -576,6 +577,7 @@ dependencies = [
  "sensed-core",
  "sensed-proto",
  "tracing",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -602,6 +604,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
  "zbus",
 ]
 

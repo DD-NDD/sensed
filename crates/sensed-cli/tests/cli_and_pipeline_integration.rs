@@ -1,5 +1,7 @@
 //! Black-box CLI subprocess and end-to-end synthetic haptics pipeline integration tests.
 
+#![cfg(unix)]
+
 use rustix::process::{Pid, Signal, kill_process};
 use sensed_core::HapticBlock2k;
 use sensed_dsp::decimator::Decimator2k;

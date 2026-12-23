@@ -1,7 +1,9 @@
-//! Clean-room Linux `/dev/uhid` virtual `DualSense` backend.
+//! Clean-room virtual `DualSense` backends (Linux `/dev/uhid` and cross-platform USB/IP).
 //!
 //! Uses a mockable [`UhidBackend`] trait so lifecycle and report-handling logic
-//! can be tested without touching kernel `/dev/uhid`.
+//! can be tested without touching kernel `/dev/uhid` or USB/IP drivers.
+
+pub mod usbip;
 
 use sensed_proto::dualsense::{DUALSENSE_PID, DualSenseInputState, SONY_VID, encode_input_report};
 use sensed_proto::hid_descriptor::{
@@ -9,8 +11,12 @@ use sensed_proto::hid_descriptor::{
     HID_REPORT_DESCRIPTOR, REPORT_ID_INPUT, build_calibration_feature, build_firmware_feature,
     build_pairing_feature, build_version_feature,
 };
+#[cfg(unix)]
 use std::fs;
-use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::io::Write;
+use std::io::{self, Read};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::time::Instant;
 
@@ -231,10 +237,12 @@ fn poll_event_from_reader<R: Read>(reader: &mut R) -> io::Result<Option<UhidEven
 }
 
 /// Real Linux `/dev/uhid` implementation matching the kernel `uhid_event` ABI.
+#[cfg(unix)]
 pub struct LinuxUhidBackend {
     file: fs::File,
 }
 
+#[cfg(unix)]
 impl LinuxUhidBackend {
     /// Opens `/dev/uhid` non-blocking.
     ///
@@ -254,6 +262,7 @@ impl LinuxUhidBackend {
     }
 }
 
+#[cfg(unix)]
 impl UhidBackend for LinuxUhidBackend {
     fn create_device(&mut self, name: &str, descriptor: &[u8]) -> io::Result<()> {
         let ev = encode_create2_event(name, descriptor);
@@ -285,6 +294,7 @@ impl UhidBackend for LinuxUhidBackend {
     }
 }
 
+#[cfg(unix)]
 impl Drop for LinuxUhidBackend {
     fn drop(&mut self) {
         let destroy = UHID_DESTROY.to_le_bytes();

@@ -15,8 +15,6 @@ path = "src/run.rs"
 
 [dependencies]
 clap.workspace = true
-libc.workspace = true
-rustix.workspace = true
 sensed-audio.workspace = true
 sensed-core.workspace = true
 sensed-dsp.workspace = true
@@ -28,6 +26,20 @@ serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+rustix.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

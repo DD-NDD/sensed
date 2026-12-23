@@ -16,6 +16,7 @@ use sensed_proto::lighting::{
 };
 use std::fs;
 use std::io;
+#[cfg(unix)]
 use std::num::NonZeroU64;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -810,6 +811,7 @@ fn run_writer_loop<W: HidTransport>(
     ctrl_rx: &Receiver<ControlCmd>,
     ram_rx: &Receiver<RamMsg>,
 ) {
+    #[cfg(unix)]
     if let Some(one) = NonZeroU64::new(1) {
         let _ = rustix::thread::set_current_timer_slack(Some(one));
     }

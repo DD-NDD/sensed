@@ -2,11 +2,17 @@
 
 use crate::icon::{IconVisualState, PrimaryState, ProfileBadge};
 use serde::Deserialize;
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::process::Command;
+#[cfg(unix)]
 use std::time::Duration;
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::UnixStream;
 
 /// Minimal unsupported gamepad entry from `StatusSnapshot`.
@@ -62,6 +68,7 @@ pub struct PolledState {
 }
 
 /// Resolves the `sensed` Unix IPC socket path.
+#[cfg(unix)]
 #[must_use]
 pub fn ipc_socket_path() -> PathBuf {
     if let Ok(rt) = std::env::var("XDG_RUNTIME_DIR")
@@ -85,6 +92,7 @@ pub fn ipc_socket_path() -> PathBuf {
 ///
 /// # Errors
 /// Returns an `io::Error` if the daemon is unreachable or times out.
+#[cfg(unix)]
 pub async fn send_ipc_timeout(cmd: &str, timeout_ms: u64) -> io::Result<String> {
     tokio::time::timeout(Duration::from_millis(timeout_ms), async {
         let mut stream = UnixStream::connect(ipc_socket_path()).await?;
@@ -104,6 +112,7 @@ pub async fn send_ipc_timeout(cmd: &str, timeout_ms: u64) -> io::Result<String> 
 ///
 /// # Errors
 /// Returns an `io::Error` on failure or timeout.
+#[cfg(unix)]
 pub async fn send_ipc(cmd: &str) -> io::Result<String> {
     send_ipc_timeout(cmd, 500).await
 }
@@ -153,6 +162,7 @@ pub fn derive_icon_state(status: Option<&DaemonStatus>) -> IconVisualState {
 }
 
 /// Polls daemon state in a single round-trip (`status.get --with-profiles`).
+#[cfg(unix)]
 pub async fn poll_state(timeout_ms: u64) -> PolledState {
     let Ok(raw) = send_ipc_timeout("status.get --with-profiles", timeout_ms).await else {
         return PolledState::default();
@@ -242,6 +252,7 @@ pub fn format_tooltip(state: &PolledState) -> (String, String) {
 }
 
 /// Starts `sensed.service`.
+#[cfg(unix)]
 pub fn start_sensed_guarded() -> bool {
     let _ = Command::new("systemctl")
         .args(["--user", "start", "sensed.service"])
@@ -250,6 +261,7 @@ pub fn start_sensed_guarded() -> bool {
 }
 
 /// Runs `systemctl --user <verb> sensed.service`.
+#[cfg(unix)]
 pub fn run_systemctl(verb: &str) {
     let _ = Command::new("systemctl")
         .args(["--user", verb, "sensed.service"])

@@ -6,7 +6,16 @@
 #![deny(unsafe_code)]
 
 pub mod actor;
+#[cfg(unix)]
 pub mod evdev;
+#[cfg(windows)]
+pub mod windows;
+
+#[cfg(windows)]
+pub use windows::{
+    WindowsHidTransport, WindowsXInputReader, discover_apex6_candidates,
+    discover_unsupported_gamepads,
+};
 
 use sensed_core::{
     BatteryState, ControllerDriver, DeviceCapabilities, DriverInfo, MotionSample, MotorFrame,
@@ -24,10 +33,16 @@ use sensed_proto::lighting::{
     parse_lighting_ram, parse_ram_block, parse_ram_commit, parse_ram_info, ram_crc32,
     ram_reply_payload,
 };
+#[cfg(unix)]
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(unix)]
+use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::path::Path;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Enumerated vendor HID interface candidate.
@@ -63,10 +78,12 @@ pub trait HidTransport: Send {
 }
 
 /// Linux `/dev/hidrawN` transport with `O_NONBLOCK | O_CLOEXEC` and exclusive `flock`.
+#[cfg(unix)]
 pub struct LinuxHidTransport {
     file: fs::File,
 }
 
+#[cfg(unix)]
 impl LinuxHidTransport {
     /// Opens a `/dev/hidrawN` device exclusively.
     ///
@@ -95,6 +112,7 @@ impl LinuxHidTransport {
     }
 }
 
+#[cfg(unix)]
 impl HidTransport for LinuxHidTransport {
     fn write_report(&mut self, report: &[u8; REPORT_LEN]) -> io::Result<()> {
         self.file.write_all(report)
@@ -233,6 +251,7 @@ pub struct UnsupportedDevice {
 ///
 /// Strictly filters on top-level `0x01:0x04`/`0x01:0x05`, excludes `sensed`'s own virtual
 /// `DualSense` (`0x054C:0x0CE6` with `HID_PHYS=sensed/input0`), and excludes `bound_container`.
+#[cfg(unix)]
 #[must_use]
 pub fn discover_unsupported_gamepads(bound_container: Option<&str>) -> Vec<UnsupportedDevice> {
     let mut out = Vec::new();
@@ -318,6 +337,7 @@ pub fn discover_unsupported_gamepads(bound_container: Option<&str>) -> Vec<Unsup
 }
 
 /// Scans `/sys/class/hidraw` for APEX 6 Pro (`0x37D7:0x2502`) interfaces.
+#[cfg(unix)]
 #[must_use]
 pub fn discover_apex6_candidates() -> Vec<HidCandidate> {
     let mut out = Vec::new();

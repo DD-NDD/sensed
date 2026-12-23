@@ -36,8 +36,12 @@ source or an extracted release archive):
 ```
 
 ### Windows
-Portable core crates build and test on Windows today; platform backends are in
-progress. See [docs/WINDOWS.md](docs/WINDOWS.md).
+See [docs/WINDOWS.md](docs/WINDOWS.md) for prerequisites (`usbip-win2` driver,
+optional `HidHide`). Extract the release `.zip` and run:
+
+```powershell
+.\scripts\install-windows.ps1
+```
 
 ## Documentation
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — technical architecture, crates, DSP pipeline, and dev checks
