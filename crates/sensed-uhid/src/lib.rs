@@ -5,7 +5,9 @@
 
 pub mod usbip;
 
-use sensed_proto::dualsense::{DUALSENSE_PID, DualSenseInputState, SONY_VID, encode_input_report};
+#[cfg(any(unix, test))]
+use sensed_proto::dualsense::{DUALSENSE_PID, SONY_VID};
+use sensed_proto::dualsense::{DualSenseInputState, encode_input_report};
 use sensed_proto::hid_descriptor::{
     FEATURE_ID_CALIBRATION, FEATURE_ID_FIRMWARE, FEATURE_ID_PAIRING, FEATURE_ID_VERSION,
     HID_REPORT_DESCRIPTOR, REPORT_ID_INPUT, build_calibration_feature, build_firmware_feature,
