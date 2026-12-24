@@ -398,12 +398,34 @@ fn append_profile_radios(target: *mut c_void, first_pos: u32, snapshot: &PolledS
 fn poll_pending_update() {
     APP.with(|cell| {
         let mut app = cell.borrow_mut();
+        let mut latest = None;
         if let Some(ref rx) = app.update_rx {
             while let Ok(upd) = rx.try_recv() {
-                app.available_update = Some(upd);
+                latest = Some(upd);
             }
         }
+        if let Some(upd) = latest {
+            app.available_update = Some(upd);
+        }
     });
+}
+
+fn spawn_update_checker() {
+    let (upd_tx, upd_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+    APP.with(|cell| cell.borrow_mut().update_rx = Some(upd_rx));
+    let _ = std::thread::Builder::new()
+        .name("sensed-tray-update".to_owned())
+        .spawn(move || {
+            std::thread::sleep(INITIAL_CHECK_DELAY);
+            loop {
+                if let Some(info) = check_latest_release()
+                    && upd_tx.send(info).is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(CHECK_INTERVAL);
+            }
+        });
 }
 
 fn populate_menu(menu: *mut c_void, snapshot: &PolledState, available_update: Option<&UpdateInfo>) {
@@ -662,21 +684,7 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         spawn_daemon();
     }
 
-    let (upd_tx, upd_rx) = std::sync::mpsc::channel::<UpdateInfo>();
-    APP.with(|cell| cell.borrow_mut().update_rx = Some(upd_rx));
-    let _ = std::thread::Builder::new()
-        .name("sensed-tray-update".to_owned())
-        .spawn(move || {
-            std::thread::sleep(INITIAL_CHECK_DELAY);
-            loop {
-                if let Some(info) = check_latest_release()
-                    && upd_tx.send(info).is_err()
-                {
-                    break;
-                }
-                std::thread::sleep(CHECK_INTERVAL);
-            }
-        });
+    spawn_update_checker();
 
     refresh_tray(hwnd, true, true);
     unsafe {
