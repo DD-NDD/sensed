@@ -107,16 +107,21 @@ impl Default for TriggerTuning {
 #[derive(Debug, Clone, Default)]
 pub struct TriggerRenderer {
     phase: f64,
+    phase_click: f64,
     cycle_phase: f64,
     prev_zone: u8,
     prev_kind: u8,
     burst_remaining: u8,
     burst_total: u8,
     burst_amp: f64,
+    last_sample: f64,
+    was_active: bool,
 }
 
 const TWO_PI: f64 = 2.0 * PI;
 const DEEP_FB_LUT: [f64; 9] = [0.0, 28.0, 47.09, 63.83, 79.19, 93.62, 96.0, 96.0, 96.0];
+/// Number of samples (`2 ms @ 2 kHz`) for smooth release fade-out when exiting a zone.
+const RELEASE_FADE_SAMPLES: usize = 4;
 
 fn effect_kind_id(fx: TriggerEffect) -> u8 {
     match fx {
@@ -142,32 +147,62 @@ impl TriggerRenderer {
     /// Resets transient burst and cycle state.
     pub fn reset(&mut self) {
         self.phase = 0.0;
+        self.phase_click = 0.0;
         self.cycle_phase = 0.0;
         self.prev_zone = 0;
         self.prev_kind = 0;
         self.burst_remaining = 0;
         self.burst_total = 1;
         self.burst_amp = 0.0;
+        self.last_sample = 0.0;
+        self.was_active = false;
+    }
+
+    fn emit_release_fade(&mut self, out: &mut [i8; 16]) {
+        if self.last_sample.abs() < 1.0 {
+            self.last_sample = 0.0;
+            return;
+        }
+        let start = self.last_sample;
+        for (i, sample) in out.iter_mut().take(RELEASE_FADE_SAMPLES).enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let frac = (i as f64 + 1.0) / (RELEASE_FADE_SAMPLES as f64);
+            let env = f64::midpoint(1.0, (PI * frac).cos());
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                *sample = (start * env).round().clamp(-127.0, 127.0) as i8;
+            }
+        }
+        self.last_sample = 0.0;
     }
 
     fn emit_burst(&mut self, out: &mut [i8; 16]) {
-        let denom = f64::from(self.burst_total.max(1));
-        let step = TWO_PI * 140.0 / 2000.0;
+        let total = f64::from(self.burst_total.max(1));
+        let body_step = TWO_PI * 115.0 / 2000.0;
+        let click_step = TWO_PI * 215.0 / 2000.0;
         for sample in out {
             if self.burst_remaining == 0 {
                 break;
             }
-            let env = f64::from(self.burst_remaining) / denom;
-            let v = (self.phase.sin() * self.burst_amp * env)
-                .round()
-                .clamp(-127.0, 127.0);
+            let elapsed = total - f64::from(self.burst_remaining);
+            // Dual-layer transient: crisp 215 Hz mechanical click (first 3 ms) + 115 Hz body decay.
+            let body_env = (-elapsed / 11.0).exp();
+            let click_env = (-elapsed / 3.0).exp();
+            let raw =
+                self.phase.sin() * 0.78 * body_env + self.phase_click.sin() * 0.58 * click_env;
+            let scaled = (raw * self.burst_amp).clamp(-127.0, 127.0);
             #[allow(clippy::cast_possible_truncation)]
             {
-                *sample = v as i8;
+                *sample = scaled.round() as i8;
             }
-            self.phase += step;
+            self.last_sample = scaled;
+            self.phase += body_step;
             while self.phase >= TWO_PI {
                 self.phase -= TWO_PI;
+            }
+            self.phase_click += click_step;
+            while self.phase_click >= TWO_PI {
+                self.phase_click -= TWO_PI;
             }
             self.burst_remaining -= 1;
         }
@@ -177,13 +212,12 @@ impl TriggerRenderer {
         let clamped_amp = clamp_finite(amp, 0.0, 127.0, 0.0);
         let step = TWO_PI * clamp_finite(freq_hz, 10.0, 250.0, 80.0) / 2000.0;
         for sample in out {
-            let v = (self.phase.sin() * clamped_amp)
-                .round()
-                .clamp(-127.0, 127.0);
+            let scaled = (self.phase.sin() * clamped_amp).clamp(-127.0, 127.0);
             #[allow(clippy::cast_possible_truncation)]
             {
-                *sample = v as i8;
+                *sample = scaled.round() as i8;
             }
+            self.last_sample = scaled;
             self.phase += step;
             while self.phase >= TWO_PI {
                 self.phase -= TWO_PI;
@@ -210,6 +244,7 @@ impl TriggerRenderer {
             self.prev_kind = kind;
         }
         let mut is_burst = false;
+        let mut produced_active = false;
         let aim_scale = clamp_finite(tuning.aim_feedback_scale, 0.0, 3.5, 0.0);
         let deep_scale = clamp_finite(tuning.deep_feedback_scale, 0.0, 3.0, 1.0);
         let snap_scale = clamp_finite(tuning.weapon_snap_scale, 0.0, 2.5, 1.4);
@@ -218,6 +253,7 @@ impl TriggerRenderer {
             TriggerEffect::Off => {
                 self.burst_remaining = 0;
                 self.phase = 0.0;
+                self.phase_click = 0.0;
                 self.cycle_phase = 0.0;
             }
             TriggerEffect::Feedback {
@@ -232,6 +268,7 @@ impl TriggerRenderer {
                         DEEP_FB_LUT[idx] * deep_scale
                     };
                     self.emit_sine(&mut out, 85.0, amp);
+                    produced_active = amp > 0.0;
                 } else {
                     self.phase = 0.0;
                 }
@@ -242,13 +279,19 @@ impl TriggerRenderer {
                 strength,
             } => {
                 if !kind_changed && self.prev_zone < start_zone && zone >= start_zone {
+                    let delta = zone.abs_diff(self.prev_zone).clamp(1, 5);
+                    let vel_scale = 0.72 + 0.11 * f64::from(delta - 1);
                     let base = (45.0 + 18.0 * f64::from(strength.min(8))).min(127.0);
-                    self.burst_amp = (base * snap_scale).min(127.0);
-                    self.burst_remaining = 24;
-                    self.burst_total = 24;
+                    let scaled = (base * snap_scale).min(127.0);
+                    self.burst_amp = (scaled * vel_scale).min(127.0);
+                    self.burst_remaining = 26;
+                    self.burst_total = 26;
+                    self.phase = 0.0;
+                    self.phase_click = 0.0;
                 }
                 if self.burst_remaining > 0 {
                     is_burst = true;
+                    produced_active = true;
                     self.emit_burst(&mut out);
                 }
             }
@@ -260,6 +303,7 @@ impl TriggerRenderer {
                 if zone >= start_zone && strength > 0 && frequency_hz > 0 {
                     let amp = (14.0 * f64::from(strength.min(8))).min(112.0);
                     self.emit_sine(&mut out, f64::from(frequency_hz), amp);
+                    produced_active = amp > 0.0;
                 } else {
                     self.phase = 0.0;
                 }
@@ -272,13 +316,19 @@ impl TriggerRenderer {
             } => {
                 // Snap-back impulse when releasing across the bow draw zone (skip first tick after mode switch).
                 if !kind_changed && self.prev_zone >= end_zone && zone < end_zone {
+                    let delta = zone.abs_diff(self.prev_zone).clamp(1, 5);
+                    let vel_scale = 0.74 + 0.10 * f64::from(delta - 1);
                     let base = (40.0 + 14.0 * f64::from(snap_force.min(8))).min(127.0);
-                    self.burst_amp = (base * snap_scale).min(127.0);
-                    self.burst_remaining = 20;
-                    self.burst_total = 20;
+                    let scaled = (base * snap_scale).min(127.0);
+                    self.burst_amp = (scaled * vel_scale).min(127.0);
+                    self.burst_remaining = 22;
+                    self.burst_total = 22;
+                    self.phase = 0.0;
+                    self.phase_click = 0.0;
                 }
                 if self.burst_remaining > 0 {
                     is_burst = true;
+                    produced_active = true;
                     self.emit_burst(&mut out);
                 } else if zone >= start_zone && strength > 0 {
                     let span = f64::from(end_zone.saturating_sub(start_zone).max(1));
@@ -287,6 +337,7 @@ impl TriggerRenderer {
                         * (0.45 + 0.55 * progress)
                         * deep_scale;
                     self.emit_sine(&mut out, 75.0, amp);
+                    produced_active = amp > 0.0;
                 }
             }
             TriggerEffect::Galloping {
@@ -297,6 +348,7 @@ impl TriggerRenderer {
                 frequency_hz,
             } => {
                 if zone >= start_zone && zone <= end_zone && frequency_hz > 0 {
+                    produced_active = true;
                     let step = f64::from(frequency_hz.clamp(1, 100)) / 2000.0;
                     let carrier_step = TWO_PI * 95.0 / 2000.0;
                     let f1 = f64::from(first_foot.min(6)) / 8.0;
@@ -312,11 +364,12 @@ impl TriggerRenderer {
                         } else {
                             0.15
                         };
-                        let v = (self.phase.sin() * 88.0 * env).round().clamp(-127.0, 127.0);
+                        let scaled = (self.phase.sin() * 88.0 * env).clamp(-127.0, 127.0);
                         #[allow(clippy::cast_possible_truncation)]
                         {
-                            *sample = v as i8;
+                            *sample = scaled.round() as i8;
                         }
+                        self.last_sample = scaled;
                         self.phase += carrier_step;
                         while self.phase >= TWO_PI {
                             self.phase -= TWO_PI;
@@ -337,6 +390,7 @@ impl TriggerRenderer {
                 period,
             } => {
                 if zone >= start_zone && zone <= end_zone && frequency_hz > 0 {
+                    produced_active = true;
                     let amp_a = (14.0 * f64::from(strength_a.min(8))).min(112.0);
                     let amp_b = (14.0 * f64::from(strength_b.min(8))).min(112.0);
                     let mod_hz = if period == 0 {
@@ -349,11 +403,12 @@ impl TriggerRenderer {
                     for sample in &mut out {
                         let blend = 0.5 - 0.5 * (self.cycle_phase * TWO_PI).cos();
                         let amp = amp_a + (amp_b - amp_a) * blend;
-                        let v = (self.phase.sin() * amp).round().clamp(-127.0, 127.0);
+                        let scaled = (self.phase.sin() * amp).clamp(-127.0, 127.0);
                         #[allow(clippy::cast_possible_truncation)]
                         {
-                            *sample = v as i8;
+                            *sample = scaled.round() as i8;
                         }
+                        self.last_sample = scaled;
                         self.phase += carrier_step;
                         while self.phase >= TWO_PI {
                             self.phase -= TWO_PI;
@@ -366,6 +421,12 @@ impl TriggerRenderer {
                 }
             }
         }
+        if !produced_active && self.was_active {
+            self.emit_release_fade(&mut out);
+        } else if !produced_active {
+            self.last_sample = 0.0;
+        }
+        self.was_active = produced_active;
         self.prev_zone = zone;
         (out, is_burst)
     }
@@ -786,5 +847,46 @@ mod tests {
         let (snap, burst) = wr.render(weapon, 255, tuning);
         assert!(burst);
         assert!(snap.iter().any(|&s| s != 0));
+    }
+
+    #[test]
+    fn weapon_fast_pull_hits_harder_and_zone_exit_fades_smoothly() {
+        let tuning = TriggerTuning::default();
+        let fx = TriggerEffect::Weapon {
+            start_zone: 3,
+            end_zone: 6,
+            strength: 5,
+        };
+        let mut slow_r = TriggerRenderer::default();
+        let _ = slow_r.render(fx, 60, tuning);
+        let (slow, _) = slow_r.render(fx, 85, tuning);
+        let slow_peak = slow.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+
+        let mut fast_r = TriggerRenderer::default();
+        let _ = fast_r.render(fx, 30, tuning);
+        let (fast, _) = fast_r.render(fx, 180, tuning);
+        let fast_peak = fast.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            fast_peak > slow_peak,
+            "expected velocity-sensitive snap: slow={slow_peak}, fast={fast_peak}"
+        );
+
+        let mut fb_r = TriggerRenderer::default();
+        let fb = TriggerEffect::Feedback {
+            start_zone: 7,
+            strength: 6,
+        };
+        let mut last = 0_i8;
+        for _ in 0..5 {
+            let (b, _) = fb_r.render(fb, 210, tuning);
+            last = b[15];
+        }
+        let (exit_b, _) = fb_r.render(fb, 10, tuning);
+        assert!(
+            (i32::from(exit_b[0]) - i32::from(last)).abs() < 20,
+            "expected smooth exit fade: last={last}, next={}",
+            exit_b[0]
+        );
+        assert_eq!(exit_b[4], 0);
     }
 }

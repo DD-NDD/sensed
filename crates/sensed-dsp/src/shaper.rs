@@ -1,4 +1,5 @@
-//! Generic dual-harmonic transient shaper with gamma curve, hold window, and attack/release.
+//! Generic dual-harmonic transient shaper with gamma curve, tapered hold window,
+//! and per-sample envelope ramping to avoid 125 Hz zipper noise.
 
 use std::f64::consts::PI;
 
@@ -44,12 +45,25 @@ pub struct ShaperSide {
 #[derive(Debug, Clone, Default)]
 pub struct TransientShaper {
     env: f64,
+    hold_peak: f64,
     hold_remaining_ms: f64,
     phase_primary: f64,
     phase_harmonic: f64,
 }
 
 impl TransientShaper {
+    /// Creates a zero-initialized transient shaper.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            env: 0.0,
+            hold_peak: 0.0,
+            hold_remaining_ms: 0.0,
+            phase_primary: 0.0,
+            phase_harmonic: 0.0,
+        }
+    }
+
     /// Returns `true` while the hold window is sustaining an impulse.
     #[must_use]
     pub const fn is_holding(&self) -> bool {
@@ -69,6 +83,11 @@ impl TransientShaper {
         } else {
             0.5
         };
+        let hold_ms = if cfg.hold_ms.is_finite() {
+            cfg.hold_ms.clamp(0.0, 200.0)
+        } else {
+            0.0
+        };
         let mut target = if input_unit.is_finite() && input_unit > 0.0 {
             input_unit.clamp(0.0, 1.0).powf(gamma)
         } else {
@@ -77,16 +96,24 @@ impl TransientShaper {
         if !self.env.is_finite() {
             self.env = 0.0;
         }
+        let prev_env = self.env;
+
         if target > 0.05 {
-            self.hold_remaining_ms = if cfg.hold_ms.is_finite() {
-                cfg.hold_ms.clamp(0.0, 200.0)
-            } else {
-                0.0
-            };
-        } else if self.hold_remaining_ms > 0.0 {
+            self.hold_remaining_ms = hold_ms;
+            self.hold_peak = self.hold_peak.max(target);
+        } else if self.hold_remaining_ms > 0.0 && hold_ms > 0.0 {
             self.hold_remaining_ms = (self.hold_remaining_ms - 8.0).max(0.0);
-            target = target.max(self.env);
+            // Tapered sustain decays smoothly instead of holding a flat cliff for 80 ms.
+            let ratio = self.hold_remaining_ms / hold_ms;
+            let floor = self.hold_peak * (0.25 + 0.75 * ratio);
+            target = target.max(floor);
+            if self.hold_remaining_ms <= 0.0 {
+                self.hold_peak = 0.0;
+            }
+        } else {
+            self.hold_peak = 0.0;
         }
+
         let tau = if target > self.env {
             side.attack_ms
         } else {
@@ -101,14 +128,20 @@ impl TransientShaper {
         if self.env < 0.002 && target == 0.0 {
             self.env = 0.0;
         }
-        let amp = self.env * 112.0;
-        if amp <= 0.5 {
+
+        let start_amp = prev_env * 112.0;
+        let end_amp = self.env * 112.0;
+        if start_amp <= 0.5 && end_amp <= 0.5 {
             return out;
         }
+
         let two_pi = 2.0 * PI;
         let step_p = two_pi * side.primary_hz / 2000.0;
         let step_h = two_pi * side.harmonic_hz / 2000.0;
-        for sample in &mut out {
+        for (i, sample) in out.iter_mut().enumerate() {
+            #[allow(clippy::cast_precision_loss)]
+            let t = f64::from(u8::try_from(i).unwrap_or(15) + 1) / 16.0;
+            let amp = start_amp + (end_amp - start_amp) * t;
             let carrier = if cfg.enabled {
                 self.phase_primary.sin() * side.primary_weight
                     + self.phase_harmonic.sin() * side.harmonic_weight
@@ -134,7 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gamma_boosts_light_impulse_and_hold_sustains() {
+    fn gamma_boosts_light_impulse_and_hold_tapers_smoothly() {
         let mut s = TransientShaper::default();
         let cfg = ShaperConfig::default();
         let side = ShaperSide {
@@ -149,8 +182,19 @@ mod tests {
         let peak1 = b1.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         assert!(peak1 > 20.0, "expected sqrt boost on 0.16, got {peak1}");
         assert!(s.is_holding());
+        let mut prev_env = s.env;
         let b2 = s.render_block(0.0, cfg, side);
         let peak2 = b2.iter().map(|v| v.abs()).fold(0.0_f64, f64::max);
         assert!(peak2 > 15.0, "expected hold sustain, got {peak2}");
+        assert!(
+            s.env <= prev_env,
+            "tapered hold should decay smoothly: {prev_env} -> {}",
+            s.env
+        );
+        for _ in 0..12 {
+            let _ = s.render_block(0.0, cfg, side);
+            assert!(s.env <= prev_env + 1e-9);
+            prev_env = s.env;
+        }
     }
 }

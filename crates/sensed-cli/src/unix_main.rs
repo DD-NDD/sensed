@@ -1303,6 +1303,16 @@ fn run_daemon(
                 c.actor.telemetry().set_max_rgb_writes(ovr);
             }
             if c.actor.telemetry().disconnected.load(Ordering::Acquire) {
+                let dsp = pipeline.telemetry();
+                tracing::info!(
+                    ticks = dsp.ticks,
+                    underrun_ticks = dsp.underrun_ticks,
+                    avg_agc_gain = format_args!("{:.2}", dsp.avg_agc_gain()),
+                    peak_gr_db = format_args!("{:.2}", dsp.peak_gr_db),
+                    soft_knee_pct = format_args!("{:.2}", dsp.soft_knee_pct()),
+                    "session DSP telemetry summary"
+                );
+                pipeline.reset_telemetry();
                 tracing::warn!("controller disconnected; releasing evdev and waiting");
                 active_test = None;
                 motor_sched.clear();
@@ -1511,6 +1521,17 @@ fn run_daemon(
         }
     }
 
+    let dsp = pipeline.telemetry();
+    if dsp.ticks > 0 {
+        tracing::info!(
+            ticks = dsp.ticks,
+            underrun_ticks = dsp.underrun_ticks,
+            avg_agc_gain = format_args!("{:.2}", dsp.avg_agc_gain()),
+            peak_gr_db = format_args!("{:.2}", dsp.peak_gr_db),
+            soft_knee_pct = format_args!("{:.2}", dsp.soft_knee_pct()),
+            "final DSP telemetry summary"
+        );
+    }
     tracing::info!("sensed daemon shutting down cleanly");
     worker_stop.store(true, Ordering::Release);
     let _ = ipc_worker.join();

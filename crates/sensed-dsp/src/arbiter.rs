@@ -8,9 +8,9 @@ use sensed_core::TriggerRoute;
 /// Dual-trigger arbitration policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DualPolicy {
-    /// Equal-weight additive mix (`Both`).
+    /// Energy-normalized equal-weight mix (`Both`, `0.5 / 0.5`).
     Mix,
-    /// Asymmetric mix prioritizing bursts without issuing hard-cut side switches.
+    /// Energy-normalized asymmetric mix prioritizing bursts (`lw + rw == 1.0`).
     WeightedMix,
     /// Exclusive side ownership with burst preemption.
     #[default]
@@ -46,13 +46,19 @@ pub struct ArbiterDecision {
     pub right_weight: f32,
 }
 
-/// Stateful arbiter selecting route and blend weights for one 8 ms block.
+/// Stateful arbiter selecting route and energy-normalized blend weights for one 8 ms block.
 #[derive(Debug, Clone, Default)]
 pub struct TriggerArbiter {
     owner: Option<TriggerRoute>,
 }
 
 impl TriggerArbiter {
+    /// Creates a zero-initialized trigger arbiter.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { owner: None }
+    }
+
     /// Resolves LT/RT overlap according to `policy`.
     pub fn decide(&mut self, policy: DualPolicy, input: ArbiterInput) -> ArbiterDecision {
         match (input.left_active, input.right_active) {
@@ -93,16 +99,16 @@ impl TriggerArbiter {
                     self.owner = Some(TriggerRoute::Both);
                     ArbiterDecision {
                         route: TriggerRoute::Both,
-                        left_weight: 1.0,
-                        right_weight: 1.0,
+                        left_weight: 0.5,
+                        right_weight: 0.5,
                     }
                 }
                 DualPolicy::WeightedMix => {
                     self.owner = Some(TriggerRoute::Both);
                     let (lw, rw) = match (input.left_burst, input.right_burst) {
-                        (true, false) => (1.0, 0.35),
-                        (false, true) => (0.35, 1.0),
-                        _ => (0.65, 0.65),
+                        (true, false) => (0.74, 0.26),
+                        (false, true) => (0.26, 0.74),
+                        _ => (0.50, 0.50),
                     };
                     ArbiterDecision {
                         route: TriggerRoute::Both,
@@ -143,7 +149,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn weighted_mix_prioritizes_burst_without_hard_cut() {
+    fn weighted_mix_normalizes_weights_and_prioritizes_burst() {
         let mut arb = TriggerArbiter::default();
         let d = arb.decide(
             DualPolicy::WeightedMix,
@@ -156,8 +162,21 @@ mod tests {
             },
         );
         assert_eq!(d.route, TriggerRoute::Both);
-        assert!((d.right_weight - 1.0).abs() < 1e-6);
-        assert!((d.left_weight - 0.35).abs() < 1e-6);
+        assert!((d.right_weight - 0.74).abs() < 1e-6);
+        assert!((d.left_weight - 0.26).abs() < 1e-6);
+        assert!((d.left_weight + d.right_weight - 1.0).abs() < 1e-6);
+
+        let both = arb.decide(
+            DualPolicy::WeightedMix,
+            ArbiterInput {
+                left_active: true,
+                right_active: true,
+                identical: false,
+                left_burst: true,
+                right_burst: true,
+            },
+        );
+        assert!((both.left_weight + both.right_weight - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -179,8 +198,6 @@ mod tests {
     #[test]
     fn priority_normalizes_both_owner_after_identical_tick() {
         let mut arb = TriggerArbiter::default();
-
-        // Identical dual input sets owner to TriggerRoute::Both.
         let identical = arb.decide(
             DualPolicy::Priority,
             ArbiterInput {
@@ -193,8 +210,6 @@ mod tests {
         );
         assert_eq!(identical.route, TriggerRoute::Both);
 
-        // Transitioning to non-identical without an exclusive burst must normalize
-        // owner to a single physical side matching its weights.
         let next = arb.decide(
             DualPolicy::Priority,
             ArbiterInput {
@@ -209,7 +224,6 @@ mod tests {
         assert!((next.left_weight - 0.0).abs() < 1e-6);
         assert!((next.right_weight - 1.0).abs() < 1e-6);
 
-        // Even with simultaneous bursts after an identical tick, route stays single-sided.
         let identical_again = arb.decide(
             DualPolicy::Priority,
             ArbiterInput {
