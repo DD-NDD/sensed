@@ -370,9 +370,11 @@ pub fn discover_apex6_candidates() -> Vec<HidCandidate> {
         if vid != VENDOR_ID || pid != PRODUCT_ID {
             continue;
         }
-        if let Ok(desc) = fs::read(dev_dir.join("report_descriptor"))
-            && report_descriptor_usage_page(&desc) != Some(VENDOR_USAGE_PAGE)
-        {
+        if let Ok(desc) = fs::read(dev_dir.join("report_descriptor")) {
+            if report_descriptor_usage_page(&desc) != Some(VENDOR_USAGE_PAGE) {
+                continue;
+            }
+        } else {
             continue;
         }
         let mut interface_number = String::new();
@@ -665,7 +667,10 @@ impl<T: HidTransport> Apex6Driver<T> {
                 if let Some(parent) = backup_path.parent() {
                     let _ = fs::create_dir_all(parent);
                 }
-                let _ = fs::write(backup_path, &current);
+                let tmp_path = backup_path.with_extension("bin.tmp");
+                if fs::write(&tmp_path, &current).is_ok() {
+                    let _ = fs::rename(&tmp_path, backup_path);
+                }
                 self.rgb_backup = Some(current);
             }
         }
@@ -724,7 +729,7 @@ impl<T: HidTransport> Apex6Driver<T> {
     fn read_ram(&mut self, ram_id: u8) -> io::Result<Vec<u8>> {
         let info_p = self.ram_exchange(&build_ram_info_request(ram_id), CMD_RAM_READ, 1)?;
         let info = parse_ram_info(&info_p);
-        if info.status != 0 || info.ram_id != ram_id || info.length == 0 {
+        if info.status != 0 || info.ram_id != ram_id || info.length == 0 || info.length > 4096 {
             return Err(io::Error::other("device refused RAM info request"));
         }
         let target_len = usize::from(info.length);

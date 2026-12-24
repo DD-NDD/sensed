@@ -242,9 +242,11 @@ fn decode_uhid_event(buf: &[u8]) -> Option<UhidEvent> {
 }
 
 #[cfg(any(unix, test))]
-fn poll_event_from_reader<R: Read>(reader: &mut R) -> io::Result<Option<UhidEvent>> {
-    let mut buf = vec![0_u8; UHID_EVENT_SIZE];
-    let n = match reader.read(&mut buf) {
+fn poll_event_from_reader_buf<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8; UHID_EVENT_SIZE],
+) -> io::Result<Option<UhidEvent>> {
+    let n = match reader.read(buf) {
         Ok(n) => n,
         Err(e)
             if matches!(
@@ -259,10 +261,21 @@ fn poll_event_from_reader<R: Read>(reader: &mut R) -> io::Result<Option<UhidEven
     Ok(decode_uhid_event(&buf[..n]))
 }
 
+#[cfg(test)]
+fn poll_event_from_reader<R: Read>(reader: &mut R) -> io::Result<Option<UhidEvent>> {
+    let mut buf = vec![0_u8; UHID_EVENT_SIZE];
+    let arr: &mut [u8; UHID_EVENT_SIZE] = buf
+        .as_mut_slice()
+        .try_into()
+        .expect("fixed UHID_EVENT_SIZE");
+    poll_event_from_reader_buf(reader, arr)
+}
+
 /// Real Linux `/dev/uhid` implementation matching the kernel `uhid_event` ABI.
 #[cfg(unix)]
 pub struct LinuxUhidBackend {
     file: fs::File,
+    poll_buf: Box<[u8; UHID_EVENT_SIZE]>,
 }
 
 #[cfg(unix)]
@@ -277,7 +290,10 @@ impl LinuxUhidBackend {
             .write(true)
             .custom_flags(0x0008_0800) // O_CLOEXEC | O_NONBLOCK
             .open("/dev/uhid")?;
-        Ok(Self { file })
+        Ok(Self {
+            file,
+            poll_buf: Box::new([0_u8; UHID_EVENT_SIZE]),
+        })
     }
 
     fn write_u32_buf(file: &mut fs::File, buf: &[u8]) -> io::Result<()> {
@@ -313,7 +329,7 @@ impl UhidBackend for LinuxUhidBackend {
     }
 
     fn poll_event(&mut self) -> io::Result<Option<UhidEvent>> {
-        poll_event_from_reader(&mut self.file)
+        poll_event_from_reader_buf(&mut self.file, &mut self.poll_buf)
     }
 }
 

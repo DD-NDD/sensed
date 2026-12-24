@@ -208,8 +208,8 @@ impl HapticsPipeline {
             1.0
         };
         let (clamped_l, clamped_r, gr_db) = self.limiter.apply(
-            &mut grip_l,
-            &mut grip_r,
+            &grip_l,
+            &grip_r,
             cfg.agc.rms_target,
             duck,
             cfg.soft_knee_limiter,
@@ -234,7 +234,7 @@ impl HapticsPipeline {
                 *slot = mixed.round().clamp(-127.0, 127.0) as i8;
             }
         }
-        let enable_trigger = left_active || right_active;
+        let enable_trigger = trig.iter().any(|&s| s != 0);
         let enable_grips = clamped_l.iter().any(|&s| s != 0) || clamped_r.iter().any(|&s| s != 0);
 
         TickResult {

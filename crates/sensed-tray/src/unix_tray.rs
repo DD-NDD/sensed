@@ -297,6 +297,12 @@ impl NotificationManager {
                     self.warned_bat_levels.retain(|&th| pct <= th + 5);
                     for th in [10_u8, 20] {
                         if pct <= th && self.warned_bat_levels.insert(th) {
+                            // Suppress redundant higher-threshold alerts if battery jumped straight below 10%.
+                            for higher in [10_u8, 20] {
+                                if higher >= th {
+                                    self.warned_bat_levels.insert(higher);
+                                }
+                            }
                             self.send(
                                 NotifySlot::Battery,
                                 &format!("Low Battery ({pct}%)"),

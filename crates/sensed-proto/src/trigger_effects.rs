@@ -109,8 +109,33 @@ pub struct TriggerRenderer {
     phase: f64,
     cycle_phase: f64,
     prev_zone: u8,
+    prev_kind: u8,
     burst_remaining: u8,
+    burst_total: u8,
     burst_amp: f64,
+}
+
+const TWO_PI: f64 = 2.0 * PI;
+const DEEP_FB_LUT: [f64; 9] = [0.0, 28.0, 47.09, 63.83, 79.19, 93.62, 96.0, 96.0, 96.0];
+
+fn effect_kind_id(fx: TriggerEffect) -> u8 {
+    match fx {
+        TriggerEffect::Off => 0,
+        TriggerEffect::Feedback { .. } => 1,
+        TriggerEffect::Weapon { .. } => 2,
+        TriggerEffect::Vibration { .. } => 3,
+        TriggerEffect::Bow { .. } => 4,
+        TriggerEffect::Galloping { .. } => 5,
+        TriggerEffect::Machine { .. } => 6,
+    }
+}
+
+fn clamp_finite(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_finite() {
+        v.clamp(lo, hi)
+    } else {
+        fallback
+    }
 }
 
 impl TriggerRenderer {
@@ -119,16 +144,20 @@ impl TriggerRenderer {
         self.phase = 0.0;
         self.cycle_phase = 0.0;
         self.prev_zone = 0;
+        self.prev_kind = 0;
         self.burst_remaining = 0;
+        self.burst_total = 1;
         self.burst_amp = 0.0;
     }
 
     fn emit_burst(&mut self, out: &mut [i8; 16]) {
+        let denom = f64::from(self.burst_total.max(1));
+        let step = TWO_PI * 140.0 / 2000.0;
         for sample in out {
             if self.burst_remaining == 0 {
                 break;
             }
-            let env = f64::from(self.burst_remaining) / 24.0;
+            let env = f64::from(self.burst_remaining) / denom;
             let v = (self.phase.sin() * self.burst_amp * env)
                 .round()
                 .clamp(-127.0, 127.0);
@@ -136,14 +165,17 @@ impl TriggerRenderer {
             {
                 *sample = v as i8;
             }
-            self.phase = (self.phase + 2.0 * PI * 140.0 / 2000.0) % (2.0 * PI);
+            self.phase += step;
+            while self.phase >= TWO_PI {
+                self.phase -= TWO_PI;
+            }
             self.burst_remaining -= 1;
         }
     }
 
     fn emit_sine(&mut self, out: &mut [i8; 16], freq_hz: f64, amp: f64) {
-        let clamped_amp = amp.clamp(0.0, 127.0);
-        let step = 2.0 * PI * freq_hz.clamp(10.0, 250.0) / 2000.0;
+        let clamped_amp = clamp_finite(amp, 0.0, 127.0, 0.0);
+        let step = TWO_PI * clamp_finite(freq_hz, 10.0, 250.0, 80.0) / 2000.0;
         for sample in out {
             let v = (self.phase.sin() * clamped_amp)
                 .round()
@@ -152,7 +184,10 @@ impl TriggerRenderer {
             {
                 *sample = v as i8;
             }
-            self.phase = (self.phase + step) % (2.0 * PI);
+            self.phase += step;
+            while self.phase >= TWO_PI {
+                self.phase -= TWO_PI;
+            }
         }
     }
 
@@ -166,25 +201,39 @@ impl TriggerRenderer {
     ) -> ([i8; 16], bool) {
         let mut out = [0_i8; 16];
         let zone = ((u16::from(position) * 10) / 256).min(9) as u8;
+        let kind = effect_kind_id(effect);
+        let kind_changed = kind != self.prev_kind;
+        if kind_changed {
+            self.burst_remaining = 0;
+            self.phase = 0.0;
+            self.cycle_phase = 0.0;
+            self.prev_kind = kind;
+        }
         let mut is_burst = false;
+        let aim_scale = clamp_finite(tuning.aim_feedback_scale, 0.0, 3.5, 0.0);
+        let deep_scale = clamp_finite(tuning.deep_feedback_scale, 0.0, 3.0, 1.0);
+        let snap_scale = clamp_finite(tuning.weapon_snap_scale, 0.0, 2.5, 1.4);
 
         match effect {
             TriggerEffect::Off => {
                 self.burst_remaining = 0;
+                self.phase = 0.0;
+                self.cycle_phase = 0.0;
             }
             TriggerEffect::Feedback {
                 start_zone,
                 strength,
             } => {
                 if zone >= start_zone && strength > 0 {
-                    let level = f64::from(strength.min(8));
+                    let idx = usize::from(strength.min(8));
                     let amp = if start_zone < 6 {
-                        (8.0 * level) * tuning.aim_feedback_scale.clamp(0.0, 3.5)
+                        (8.0 * f64::from(strength.min(8))) * aim_scale
                     } else {
-                        (28.0 * level.powf(0.75)).min(96.0)
-                            * tuning.deep_feedback_scale.clamp(0.0, 3.0)
+                        DEEP_FB_LUT[idx] * deep_scale
                     };
                     self.emit_sine(&mut out, 85.0, amp);
+                } else {
+                    self.phase = 0.0;
                 }
             }
             TriggerEffect::Weapon {
@@ -192,10 +241,11 @@ impl TriggerRenderer {
                 end_zone: _,
                 strength,
             } => {
-                if self.prev_zone < start_zone && zone >= start_zone {
+                if !kind_changed && self.prev_zone < start_zone && zone >= start_zone {
                     let base = (45.0 + 18.0 * f64::from(strength.min(8))).min(127.0);
-                    self.burst_amp = (base * tuning.weapon_snap_scale.clamp(0.0, 2.5)).min(127.0);
-                    self.burst_remaining = 24; // 12 ms crisp snap at 2 kHz
+                    self.burst_amp = (base * snap_scale).min(127.0);
+                    self.burst_remaining = 24;
+                    self.burst_total = 24;
                 }
                 if self.burst_remaining > 0 {
                     is_burst = true;
@@ -210,6 +260,8 @@ impl TriggerRenderer {
                 if zone >= start_zone && strength > 0 && frequency_hz > 0 {
                     let amp = (14.0 * f64::from(strength.min(8))).min(112.0);
                     self.emit_sine(&mut out, f64::from(frequency_hz), amp);
+                } else {
+                    self.phase = 0.0;
                 }
             }
             TriggerEffect::Bow {
@@ -218,11 +270,12 @@ impl TriggerRenderer {
                 strength,
                 snap_force,
             } => {
-                // Snap-back impulse when releasing across the bow draw zone.
-                if self.prev_zone >= end_zone && zone < end_zone {
+                // Snap-back impulse when releasing across the bow draw zone (skip first tick after mode switch).
+                if !kind_changed && self.prev_zone >= end_zone && zone < end_zone {
                     let base = (40.0 + 14.0 * f64::from(snap_force.min(8))).min(127.0);
-                    self.burst_amp = (base * tuning.weapon_snap_scale.clamp(0.0, 2.5)).min(127.0);
+                    self.burst_amp = (base * snap_scale).min(127.0);
                     self.burst_remaining = 20;
+                    self.burst_total = 20;
                 }
                 if self.burst_remaining > 0 {
                     is_burst = true;
@@ -232,7 +285,7 @@ impl TriggerRenderer {
                     let progress = (f64::from(zone.saturating_sub(start_zone)) / span).min(1.0);
                     let amp = (20.0 + 11.0 * f64::from(strength.min(8)))
                         * (0.45 + 0.55 * progress)
-                        * tuning.deep_feedback_scale.clamp(0.0, 3.0);
+                        * deep_scale;
                     self.emit_sine(&mut out, 75.0, amp);
                 }
             }
@@ -245,19 +298,33 @@ impl TriggerRenderer {
             } => {
                 if zone >= start_zone && zone <= end_zone && frequency_hz > 0 {
                     let step = f64::from(frequency_hz.clamp(1, 100)) / 2000.0;
+                    let carrier_step = TWO_PI * 95.0 / 2000.0;
                     let f1 = f64::from(first_foot.min(6)) / 8.0;
                     let f2 = f64::from(second_foot.clamp(first_foot.saturating_add(1), 7)) / 8.0;
                     for sample in &mut out {
-                        let d1 = (self.cycle_phase - f1).abs();
-                        let d2 = (self.cycle_phase - f2).abs();
-                        let env = if d1 < 0.08 || d2 < 0.08 { 1.0 } else { 0.15 };
+                        let raw_d1 = (self.cycle_phase - f1).abs();
+                        let d1 = raw_d1.min(1.0 - raw_d1);
+                        let raw_d2 = (self.cycle_phase - f2).abs();
+                        let d2 = raw_d2.min(1.0 - raw_d2);
+                        let d = d1.min(d2);
+                        let env = if d < 0.08 {
+                            1.0 - 0.85 * (d / 0.08)
+                        } else {
+                            0.15
+                        };
                         let v = (self.phase.sin() * 88.0 * env).round().clamp(-127.0, 127.0);
                         #[allow(clippy::cast_possible_truncation)]
                         {
                             *sample = v as i8;
                         }
-                        self.phase = (self.phase + 2.0 * PI * 95.0 / 2000.0) % (2.0 * PI);
-                        self.cycle_phase = (self.cycle_phase + step) % 1.0;
+                        self.phase += carrier_step;
+                        while self.phase >= TWO_PI {
+                            self.phase -= TWO_PI;
+                        }
+                        self.cycle_phase += step;
+                        while self.cycle_phase >= 1.0 {
+                            self.cycle_phase -= 1.0;
+                        }
                     }
                 }
             }
@@ -278,16 +345,23 @@ impl TriggerRenderer {
                         10.0 / f64::from(period)
                     };
                     let step = mod_hz.clamp(0.5, 50.0) / 2000.0;
-                    let carrier_step = 2.0 * PI * f64::from(frequency_hz.clamp(10, 250)) / 2000.0;
+                    let carrier_step = TWO_PI * f64::from(frequency_hz.clamp(10, 250)) / 2000.0;
                     for sample in &mut out {
-                        let amp = if self.cycle_phase < 0.5 { amp_a } else { amp_b };
+                        let blend = 0.5 - 0.5 * (self.cycle_phase * TWO_PI).cos();
+                        let amp = amp_a + (amp_b - amp_a) * blend;
                         let v = (self.phase.sin() * amp).round().clamp(-127.0, 127.0);
                         #[allow(clippy::cast_possible_truncation)]
                         {
                             *sample = v as i8;
                         }
-                        self.phase = (self.phase + carrier_step) % (2.0 * PI);
-                        self.cycle_phase = (self.cycle_phase + step) % 1.0;
+                        self.phase += carrier_step;
+                        while self.phase >= TWO_PI {
+                            self.phase -= TWO_PI;
+                        }
+                        self.cycle_phase += step;
+                        while self.cycle_phase >= 1.0 {
+                            self.cycle_phase -= 1.0;
+                        }
                     }
                 }
             }
@@ -354,15 +428,16 @@ pub fn decode_trigger_block(fx: &[u8; 11]) -> TriggerEffect {
                 strength: strength_from_byte(fx[3]),
             }
         }
-        // Legacy simple Vibration (0x06)
+        // Legacy simple Vibration (0x06): fx[2] is 0..=63 amplitude.
         0x06 => {
             if fx[1] == 0 || fx[2] == 0 {
                 return TriggerEffect::Off;
             }
+            let strength = ((u16::from(fx[2].min(63)) * 8) / 64).clamp(1, 8) as u8;
             TriggerEffect::Vibration {
                 start_zone: zone_from_pos(fx[3]),
-                strength: strength_from_byte(fx[2]),
-                frequency_hz: fx[1].max(20),
+                strength,
+                frequency_hz: fx[1].max(10),
             }
         }
         0x21 => {
@@ -437,12 +512,12 @@ pub fn decode_trigger_block(fx: &[u8; 11]) -> TriggerEffect {
         }
         0x26 => {
             let mask = u16::from_le_bytes([fx[1], fx[2]]) & 0x03FF;
-            if mask == 0 {
+            if mask == 0 || fx[9] == 0 {
                 return TriggerEffect::Off;
             }
             let start_zone = u8::try_from(mask.trailing_zeros()).unwrap_or(0).min(9);
             let strength = decode_packed_zone_strength(fx, mask, start_zone);
-            let frequency_hz = fx[9].max(20);
+            let frequency_hz = fx[9].max(10);
             TriggerEffect::Vibration {
                 start_zone,
                 strength,

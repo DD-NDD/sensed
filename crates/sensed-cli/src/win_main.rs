@@ -32,7 +32,8 @@ use sensed_proto::trigger_effects::{
 use sensed_uhid::UhidEvent;
 use sensed_uhid::VirtualDualSense;
 use sensed_uhid::usbip::{
-    USBIP_BUSID, USBIP_DEFAULT_PORT, UsbipBackend, attach_local_usbip, find_usbip_exe,
+    USBIP_BUSID, USBIP_DEFAULT_PORT, UsbipBackend, attach_local_usbip, detach_local_usbip,
+    find_usbip_exe,
 };
 use serde::Serialize;
 use std::collections::VecDeque;
@@ -49,11 +50,13 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE, GetLastError,
     INVALID_HANDLE_VALUE,
 };
+use windows_sys::Win32::Media::{timeBeginPeriod, timeEndPeriod};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
 };
 use windows_sys::Win32::System::Console::{
-    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, SetConsoleCtrlHandler,
+    CTRL_BREAK_EVENT, CTRL_C_EVENT, CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+    SetConsoleCtrlHandler,
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE, PIPE_TYPE_BYTE,
@@ -62,13 +65,58 @@ use windows_sys::Win32::System::Pipes::{
 
 const PIPE_NAME: &str = r"\\.\pipe\sensed";
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_DONE: AtomicBool = AtomicBool::new(false);
+
+struct TimerPeriodGuard;
+
+impl TimerPeriodGuard {
+    fn acquire() -> Self {
+        unsafe {
+            let _ = timeBeginPeriod(1);
+        }
+        Self
+    }
+}
+
+impl Drop for TimerPeriodGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = timeEndPeriod(1);
+        }
+    }
+}
+
+fn find_hidhide_cli() -> Option<PathBuf> {
+    [
+        r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe",
+        r"C:\Program Files\Nefarius Software Solutions\HidHide\HidHideCLI.exe",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|p| p.exists())
+}
 
 unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> i32 {
     if matches!(
         ctrl_type,
-        CTRL_C_EVENT | CTRL_BREAK_EVENT | CTRL_CLOSE_EVENT
+        CTRL_C_EVENT
+            | CTRL_BREAK_EVENT
+            | CTRL_CLOSE_EVENT
+            | CTRL_LOGOFF_EVENT
+            | CTRL_SHUTDOWN_EVENT
     ) {
         SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+        if matches!(
+            ctrl_type,
+            CTRL_CLOSE_EVENT | CTRL_LOGOFF_EVENT | CTRL_SHUTDOWN_EVENT
+        ) {
+            for _ in 0..200 {
+                if SHUTDOWN_DONE.load(Ordering::Acquire) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
         1
     } else {
         0
@@ -500,7 +548,7 @@ fn dispatch_ipc(
         ["diagnose.get"] => serde_json::json!({
             "platform": "windows",
             "usbip_found": find_usbip_exe().is_some(),
-            "hidhide_present": Path::new(r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe").exists(),
+            "hidhide_present": find_hidhide_cli().is_some(),
             "hid_candidates": discover_apex6_candidates().len(),
         })
         .to_string(),
@@ -741,6 +789,8 @@ fn run_daemon(
     no_attach: bool,
 ) -> io::Result<()> {
     install_ctrl_handler();
+    SHUTDOWN_DONE.store(false, Ordering::Release);
+    let _timer_guard = TimerPeriodGuard::acquire();
     let mut store = ProfileStore::load_from_path(config_path);
     let include_audio = store.config.audio.enabled && !no_audio;
     let audio_health = Arc::new(AudioHealth::default());
@@ -791,14 +841,21 @@ fn run_daemon(
         include_audio,
         "USB/IP virtual DualSense server listening"
     );
+    let mut attached_vhci_port: Option<u32> = None;
+    let mut last_attach_try: Option<Instant> = None;
     if !no_attach {
-        if let Err(e) = attach_local_usbip(bound_port, USBIP_BUSID) {
-            tracing::warn!(
-                error = %e,
-                "auto usbip attach skipped; install usbip-win2 and attach manually"
-            );
-        } else {
-            tracing::info!("attached virtual DualSense via usbip-win2");
+        last_attach_try = Some(Instant::now());
+        match attach_local_usbip(bound_port, USBIP_BUSID) {
+            Ok(port) => {
+                attached_vhci_port = port;
+                tracing::info!(vhci_port = ?port, "attached virtual DualSense via usbip-win2");
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "auto usbip attach deferred; will retry (install usbip-win2 if missing)"
+                );
+            }
         }
     }
     let mut virtual_pad = VirtualDualSense::create(usbip_backend, mac)?;
@@ -858,7 +915,9 @@ fn run_daemon(
     let mut last_heartbeat = Instant::now();
     let mut last_bat_poll = Instant::now();
     let mut last_status_write = Instant::now();
-    let mut last_unsup_scan = Instant::now();
+    let mut last_unsup_scan: Option<Instant> = None;
+    let mut last_connect_try: Option<Instant> = None;
+    let mut last_xinput_try: Option<Instant> = None;
     let mut next_tick = Instant::now();
     let mut pending_second: Option<(MotorFrame, Instant)> = None;
 
@@ -908,11 +967,30 @@ fn run_daemon(
             });
         }
 
-        if ctrl.is_none() {
+        if !no_attach
+            && !virtual_pad.backend().is_attached()
+            && last_attach_try.is_none_or(|t| t.elapsed() >= Duration::from_secs(3))
+        {
+            last_attach_try = Some(Instant::now());
+            match attach_local_usbip(bound_port, USBIP_BUSID) {
+                Ok(port) => {
+                    attached_vhci_port = port;
+                    tracing::info!(vhci_port = ?port, "attached virtual DualSense via usbip-win2");
+                }
+                Err(e) => {
+                    tracing::debug!(error = %e, "usbip attach retry deferred");
+                }
+            }
+        }
+
+        if ctrl.is_none()
+            && last_connect_try.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            last_connect_try = Some(Instant::now());
             ctrl = try_connect_controller(&store, &mut previous_candidate);
         }
-        if last_unsup_scan.elapsed() >= Duration::from_secs(4) {
-            last_unsup_scan = Instant::now();
+        if last_unsup_scan.is_none_or(|t| t.elapsed() >= Duration::from_secs(5)) {
+            last_unsup_scan = Some(Instant::now());
             let unsup: Vec<UnsupportedDeviceJson> = discover_unsupported_gamepads(None)
                 .into_iter()
                 .map(|u| UnsupportedDeviceJson {
@@ -930,7 +1008,7 @@ fn run_daemon(
         let auto_switch_enabled = auto_switch_ovr.unwrap_or(store.config.auto_switch.enabled);
         let rgb_enabled = rgb_enabled_ovr.unwrap_or(store.config.rgb.enabled);
         if last_scan.elapsed()
-            >= Duration::from_millis(store.config.auto_switch.scan_interval_ms.max(500))
+            >= Duration::from_millis(store.config.auto_switch.scan_interval_ms.max(2000))
         {
             last_scan = Instant::now();
             auto_match = if auto_switch_enabled {
@@ -952,7 +1030,14 @@ fn run_daemon(
                 tracing::warn!("controller disconnected; waiting for reconnect");
                 pending_second = None;
                 active_test = None;
+                rumble_low = 0;
+                rumble_high = 0;
+                left_fx = TriggerEffect::Off;
+                right_fx = TriggerEffect::Off;
+                left_trig_renderer = TriggerRenderer::default();
+                right_trig_renderer = TriggerRenderer::default();
                 ctrl = None;
+                last_connect_try = Some(Instant::now());
                 continue;
             }
             if do_bat || last_bat_poll.elapsed() >= Duration::from_secs(15) {
@@ -961,7 +1046,17 @@ fn run_daemon(
             }
         }
 
-        let changed = xinput.poll().unwrap_or(false);
+        let changed = if xinput.is_connected()
+            || ctrl.is_some()
+            || last_xinput_try.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+        {
+            if !xinput.is_connected() && ctrl.is_none() {
+                last_xinput_try = Some(Instant::now());
+            }
+            xinput.poll().unwrap_or(false)
+        } else {
+            false
+        };
         if changed && let Some(ref c) = ctrl {
             c.actor.notify_input_activity();
         }
@@ -1093,6 +1188,11 @@ fn run_daemon(
 
             if last_status_write.elapsed() >= Duration::from_secs(1) {
                 last_status_write = now;
+                if include_audio {
+                    audio_health
+                        .capture_alive
+                        .store(virtual_pad.backend().is_attached(), Ordering::Release);
+                }
                 let mut snap = build_snapshot(
                     ctrl.as_ref(),
                     active_slug,
@@ -1120,28 +1220,37 @@ fn run_daemon(
                         let _ = fs::create_dir_all(parent);
                     }
                     if let Ok(j) = serde_json::to_string(&snap) {
-                        let _ = fs::write(p, j);
+                        let tmp = p.with_extension("json.tmp");
+                        if fs::write(&tmp, j).is_ok() {
+                            let _ = fs::rename(&tmp, p);
+                        }
                     }
                 }
             }
         }
-        thread::sleep(Duration::from_millis(1));
+        if ctrl.is_none() && !virtual_pad.backend().is_attached() {
+            thread::sleep(Duration::from_millis(50));
+        } else {
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     worker_stop.store(true, Ordering::Release);
     // Wake blocking ConnectNamedPipe with a dummy client connect.
     let _ = send_ipc("status.get");
     let _ = ipc_worker.join();
+    if let Some(port) = attached_vhci_port {
+        let _ = detach_local_usbip(port);
+    }
     drop(ctrl);
     drop(virtual_pad);
+    SHUTDOWN_DONE.store(true, Ordering::Release);
     Ok(())
 }
 
 fn run_diagnose() {
     let usbip = find_usbip_exe();
-    let hidhide =
-        Path::new(r"C:\Program Files\Nefarius Software Solutions\HidHide\x64\HidHideCLI.exe")
-            .exists();
+    let hidhide = find_hidhide_cli().is_some();
     let cands = discover_apex6_candidates();
     let mut xi = WindowsXInputReader::default();
     let _ = xi.poll();

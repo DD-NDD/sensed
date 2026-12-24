@@ -408,29 +408,6 @@ impl SharedUsbipState {
         )
     }
 
-    fn flush_pending_inputs(&mut self, stream: &mut TcpStream) -> io::Result<()> {
-        while !self.pending_in.is_empty() && !self.input_queue.is_empty() {
-            let (Some(urb), Some(report)) =
-                (self.pending_in.pop_front(), self.input_queue.pop_front())
-            else {
-                break;
-            };
-            let n = report.len().min(urb.max_len);
-            write_ret_submit(
-                stream,
-                urb.seqnum,
-                urb.devid,
-                urb.ep,
-                USBIP_DIR_IN,
-                0,
-                &report[..n],
-                0,
-                None,
-            )?;
-        }
-        Ok(())
-    }
-
     #[allow(clippy::too_many_lines)]
     fn handle_control_transfer(
         &mut self,
@@ -497,13 +474,18 @@ impl SharedUsbipState {
             }
         }
 
-        // Class requests (HID + basic Audio Feature Unit ack)
+        // Class requests (HID + UAC 1.0 Audio Control Feature Unit ID 2 on Interface 0)
         if req_kind == 1 {
+            let recipient = bm_req_type & 0x1F;
             let hid_if = u16::from(if self.include_audio { 2_u8 } else { 0_u8 });
-            if w_index == hid_if {
+            if recipient == 0x01 && w_index == hid_if {
                 match (is_in, b_request) {
                     (true, HID_REQ_GET_REPORT) => {
+                        let report_type = (w_value >> 8) as u8;
                         let report_id = (w_value & 0xFF) as u8;
+                        if report_type != 0x03 {
+                            return (ERR_EPIPE, Vec::new());
+                        }
                         return match build_feature_reply(report_id, self.mac) {
                             Some(mut r) => {
                                 r.truncate(max_len);
@@ -515,12 +497,14 @@ impl SharedUsbipState {
                     (false, HID_REQ_SET_REPORT) => {
                         let rtype = ((w_value >> 8) & 0xFF) as u8;
                         let report_num = (w_value & 0xFF) as u8;
-                        self.events.push_back(UhidEvent::SetReport {
-                            id: 0,
-                            report_num,
-                            rtype,
-                            data: out_data.to_vec(),
-                        });
+                        if self.events.len() < 64 {
+                            self.events.push_back(UhidEvent::SetReport {
+                                id: 0,
+                                report_num,
+                                rtype,
+                                data: out_data.to_vec(),
+                            });
+                        }
                         return (0, Vec::new());
                     }
                     (true, HID_REQ_GET_IDLE) => {
@@ -540,30 +524,42 @@ impl SharedUsbipState {
                     _ => return (ERR_EPIPE, Vec::new()),
                 }
             }
-            // UAC 1.0 Audio Feature Unit (Mute = 0x01, Volume = 0x02).
-            // Defaults to unmuted + full 0 dB (0x0000) so Windows never attenuates USB haptics.
-            let cs = (w_value >> 8) as u8;
-            if is_in {
-                let data: Vec<u8> = match (cs, b_request) {
-                    (0x01, UAC_GET_CUR) => vec![u8::from(self.audio_muted)],
-                    (0x02, UAC_GET_CUR) => self.audio_volume.to_le_bytes().to_vec(),
-                    (0x02, UAC_GET_MIN) => (-12_800_i16).to_le_bytes().to_vec(), // -50 dB
-                    (0x02, UAC_GET_MAX) => 0_i16.to_le_bytes().to_vec(),         // 0 dB (100%)
-                    (0x02, UAC_GET_RES) => 256_i16.to_le_bytes().to_vec(),       // 1 dB step
-                    _ => vec![0_u8; max_len.min(2)],
-                };
-                let n = data.len().min(max_len);
-                return (0, data[..n].to_vec());
-            }
-            if b_request == UAC_SET_CUR {
-                match cs {
-                    0x01 if !out_data.is_empty() => self.audio_muted = out_data[0] != 0,
-                    0x02 if out_data.len() >= 2 => {
-                        self.audio_volume =
-                            i16::from_le_bytes([out_data[0], out_data[1]]).clamp(-12_800, 0);
-                    }
-                    _ => {}
+            // Only handle Feature Unit ID 2 on Audio Control Interface 0.
+            // Endpoint class requests (e.g. UAC sample-rate SET_CUR `0x22, wIndex=0x0001`)
+            // MUST NOT toggle mute state!
+            if self.include_audio
+                && recipient == 0x01
+                && w_index.trailing_zeros() >= 8
+                && (w_index >> 8) == 2
+            {
+                let cs = (w_value >> 8) as u8;
+                if is_in {
+                    let data: Vec<u8> = match (cs, b_request) {
+                        (0x01, UAC_GET_CUR) => vec![u8::from(self.audio_muted)],
+                        (0x02, UAC_GET_CUR) => self.audio_volume.to_le_bytes().to_vec(),
+                        (0x02, UAC_GET_MIN) => (-12_800_i16).to_le_bytes().to_vec(), // -50 dB
+                        (0x02, UAC_GET_MAX) => 0_i16.to_le_bytes().to_vec(),         // 0 dB (100%)
+                        (0x02, UAC_GET_RES) => 256_i16.to_le_bytes().to_vec(),       // 1 dB step
+                        _ => vec![0_u8; max_len.min(2)],
+                    };
+                    let n = data.len().min(max_len);
+                    return (0, data[..n].to_vec());
                 }
+                if b_request == UAC_SET_CUR {
+                    match cs {
+                        0x01 if !out_data.is_empty() => self.audio_muted = out_data[0] != 0,
+                        0x02 if out_data.len() >= 2 => {
+                            self.audio_volume =
+                                i16::from_le_bytes([out_data[0], out_data[1]]).clamp(-12_800, 0);
+                        }
+                        _ => {}
+                    }
+                }
+                return (0, Vec::new());
+            }
+            // Acknowledge other audio class requests (e.g. endpoint sample rate 48 kHz) safely.
+            if is_in {
+                return (0, vec![0_u8; max_len.min(3)]);
             }
             return (0, Vec::new());
         }
@@ -676,7 +672,10 @@ fn read_body_exact(
                     io::ErrorKind::WouldBlock
                         | io::ErrorKind::TimedOut
                         | io::ErrorKind::Interrupted
-                ) => {}
+                ) =>
+            {
+                thread::sleep(Duration::from_millis(1));
+            }
             Err(e) => return Err(e),
         }
     }
@@ -725,7 +724,7 @@ fn handle_client(
         }
         OP_REQ_IMPORT => {
             let mut busid_raw = [0_u8; 32];
-            if !matches!(read_exact_or_timeout(&mut stream, &mut busid_raw), Ok(true)) {
+            if read_body_exact(&mut stream, &mut busid_raw, stop).is_err() {
                 return;
             }
             let busid = std::str::from_utf8(&busid_raw)
@@ -758,16 +757,45 @@ fn handle_client(
         _ => return,
     }
 
-    // Phase 2: Attached URB loop
+    // Phase 2: Attached URB loop (reuses scratch buffers, never holds mutex across TCP writes).
     let mut hdr = [0_u8; 48];
+    let mut out_payload: Vec<u8> = Vec::with_capacity(512);
+    let mut iso_descs: Vec<[u8; 16]> = Vec::with_capacity(16);
     while !stop.load(Ordering::Acquire) {
+        let mut ready_in: Vec<(PendingInUrb, [u8; 64])> = Vec::new();
         {
             let mut st = state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if st.flush_pending_inputs(&mut stream).is_err() {
+            while !st.pending_in.is_empty() && !st.input_queue.is_empty() {
+                if let (Some(u), Some(r)) = (st.pending_in.pop_front(), st.input_queue.pop_front())
+                {
+                    ready_in.push((u, r));
+                }
+            }
+        }
+        let mut write_err = false;
+        for (urb, report) in ready_in {
+            let n = report.len().min(urb.max_len);
+            if write_ret_submit(
+                &mut stream,
+                urb.seqnum,
+                urb.devid,
+                urb.ep,
+                USBIP_DIR_IN,
+                0,
+                &report[..n],
+                0,
+                None,
+            )
+            .is_err()
+            {
+                write_err = true;
                 break;
             }
+        }
+        if write_err {
+            break;
         }
         match read_exact_or_timeout(&mut stream, &mut hdr) {
             Ok(false) => continue,
@@ -805,29 +833,29 @@ fn handle_client(
                 if xfer_len > 262_144 {
                     break;
                 }
-                let mut out_payload = if direction == USBIP_DIR_OUT && xfer_len > 0 {
-                    vec![0_u8; xfer_len]
+                if direction == USBIP_DIR_OUT && xfer_len > 0 {
+                    out_payload.resize(xfer_len, 0);
+                    if read_body_exact(&mut stream, &mut out_payload, stop).is_err() {
+                        break;
+                    }
                 } else {
-                    Vec::new()
-                };
-                if !out_payload.is_empty()
-                    && read_body_exact(&mut stream, &mut out_payload, stop).is_err()
-                {
-                    break;
+                    out_payload.clear();
                 }
                 let iso_count = if n_pkts > 0 && n_pkts != USB_NO_ISO_PACKETS {
-                    (n_pkts as usize).min(256)
+                    if n_pkts > 256 {
+                        break;
+                    }
+                    n_pkts as usize
                 } else {
                     0
                 };
-                let mut iso_descs = vec![[0_u8; 16]; iso_count];
+                iso_descs.resize(iso_count, [0_u8; 16]);
                 let mut bad_iso = false;
                 for d in &mut iso_descs {
                     if read_body_exact(&mut stream, d, stop).is_err() {
                         bad_iso = true;
                         break;
                     }
-                    // Acknowledge each ISO OUT packet cleanly (`actual_length = length`, `status = 0`).
                     d.copy_within(4..8, 8);
                     d[12..16].copy_from_slice(&0_i32.to_be_bytes());
                 }
@@ -859,23 +887,42 @@ fn handle_client(
                         break;
                     }
                 } else if ep == EP_HID_IN && direction == USBIP_DIR_IN {
-                    let send_res = {
+                    let maybe_report = {
                         let mut st = state
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if st.pending_in.len() >= 16 {
-                            let _ = st.pending_in.pop_front();
+                        if let Some(report) = st.input_queue.pop_front() {
+                            Some(report)
+                        } else {
+                            if st.pending_in.len() >= 16 {
+                                let _ = st.pending_in.pop_front();
+                            }
+                            st.pending_in.push_back(PendingInUrb {
+                                seqnum,
+                                devid,
+                                ep,
+                                max_len: xfer_len,
+                            });
+                            None
                         }
-                        st.pending_in.push_back(PendingInUrb {
+                    };
+                    if let Some(report) = maybe_report {
+                        let n = report.len().min(xfer_len);
+                        if write_ret_submit(
+                            &mut stream,
                             seqnum,
                             devid,
                             ep,
-                            max_len: xfer_len,
-                        });
-                        st.flush_pending_inputs(&mut stream)
-                    };
-                    if send_res.is_err() {
-                        break;
+                            direction,
+                            0,
+                            &report[..n],
+                            0,
+                            None,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
                     }
                 } else if ep == EP_HID_OUT && direction == USBIP_DIR_OUT {
                     {
@@ -883,7 +930,7 @@ fn handle_client(
                             .lock()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
                         if st.events.len() < 64 {
-                            st.events.push_back(UhidEvent::Output(out_payload));
+                            st.events.push_back(UhidEvent::Output(out_payload.clone()));
                         }
                     }
                     if write_ret_submit(
@@ -911,7 +958,19 @@ fn handle_client(
                     if let Some(cb) = sink
                         && !out_payload.is_empty()
                     {
-                        cb(&out_payload);
+                        if iso_descs.is_empty() {
+                            cb(&out_payload);
+                        } else {
+                            for d in &iso_descs {
+                                let off = u32::from_be_bytes([d[0], d[1], d[2], d[3]]) as usize;
+                                let len = u32::from_be_bytes([d[4], d[5], d[6], d[7]]) as usize;
+                                if let Some(slice) = out_payload.get(off..off.saturating_add(len))
+                                    && !slice.is_empty()
+                                {
+                                    cb(slice);
+                                }
+                            }
+                        }
                     }
                     let iso_opt = if iso_descs.is_empty() {
                         None
@@ -957,6 +1016,9 @@ fn handle_client(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     st.attached = false;
+    st.config_value = 0;
+    st.audio_alt = 0;
+    st.input_queue.clear();
     st.pending_in.clear();
     st.events.push_back(UhidEvent::Stopped);
 }
@@ -1117,11 +1179,11 @@ pub fn find_usbip_exe() -> Option<std::path::PathBuf> {
     None
 }
 
-/// Invokes `usbip attach -r 127.0.0.1 -b 1-1` (best-effort helper for `usbip-win2`).
+/// Invokes `usbip attach -r 127.0.0.1 -b 1-1` and returns the attached VHCI port if parsed.
 ///
 /// # Errors
 /// Returns an `io::Error` if `usbip` is missing or returns a non-zero exit status.
-pub fn attach_local_usbip(port: u16, busid: &str) -> io::Result<()> {
+pub fn attach_local_usbip(port: u16, busid: &str) -> io::Result<Option<u32>> {
     let exe = find_usbip_exe().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -1129,21 +1191,54 @@ pub fn attach_local_usbip(port: u16, busid: &str) -> io::Result<()> {
         )
     })?;
     let mut cmd = Command::new(exe);
-    cmd.args([
-        "--tcp-port",
-        &port.to_string(),
-        "attach",
-        "-r",
-        "127.0.0.1",
-        "-b",
-        busid,
-    ]);
+    if port != USBIP_DEFAULT_PORT {
+        cmd.args(["--tcp-port", &port.to_string()]);
+    }
+    cmd.args(["attach", "-r", "127.0.0.1", "-b", busid]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let out = cmd.output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if out.status.success() {
+        let vhci_port = stdout
+            .split(|c: char| !c.is_ascii_digit())
+            .rev()
+            .find_map(|tok| tok.parse::<u32>().ok());
+        Ok(vhci_port)
+    } else {
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        Err(io::Error::other(format!("usbip attach failed: {detail}")))
+    }
+}
+
+/// Detaches a previously attached local USB/IP VHCI port (best-effort on shutdown).
+///
+/// # Errors
+/// Returns an `io::Error` if `usbip` is missing or returns a non-zero exit status.
+pub fn detach_local_usbip(vhci_port: u32) -> io::Result<()> {
+    let exe = find_usbip_exe()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "usbip.exe not found"))?;
+    let mut cmd = Command::new(exe);
+    cmd.args(["detach", "-p", &vhci_port.to_string()]);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
     let out = cmd.output()?;
     if out.status.success() {
         Ok(())
     } else {
         Err(io::Error::other(format!(
-            "usbip attach failed: {}",
+            "usbip detach failed: {}",
             String::from_utf8_lossy(&out.stderr).trim()
         )))
     }
@@ -1246,6 +1341,27 @@ mod tests {
         assert_eq!(
             st.handle_control_transfer([0xA1, 0x81, 0x00, 0x01, 0x00, 0x02, 1, 0], &[], 1),
             (0, vec![1])
+        );
+        // Endpoint SET_CUR sample-rate (bmRequestType=0x22, wIndex=0x0001) MUST NOT touch mute!
+        st.audio_muted = false;
+        assert_eq!(
+            st.handle_control_transfer(
+                [0x22, 0x01, 0x00, 0x01, 0x01, 0x00, 3, 0],
+                &[0x80, 0xBB, 0x00],
+                0
+            ),
+            (0, Vec::new())
+        );
+        assert!(!st.audio_muted);
+        // GET_REPORT with Input type (0x01) must NOT return Feature 0x05.
+        assert_eq!(
+            st.handle_control_transfer(
+                [0xA1, HID_REQ_GET_REPORT, 0x05, 0x01, 2, 0, 41, 0],
+                &[],
+                41
+            )
+            .0,
+            ERR_EPIPE
         );
     }
 

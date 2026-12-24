@@ -1164,6 +1164,9 @@ fn run_daemon(
     let mut last_heartbeat = Instant::now();
     let mut last_battery_poll = Instant::now();
     let mut last_status_write = Instant::now();
+    let mut last_connect_try: Option<Instant> = None;
+    let mut last_evdev_try: Option<Instant> = None;
+    let mut last_pin_prune = Instant::now();
     let mut next_tick = Instant::now();
     let mut motor_sched = MotorHalfScheduler::default();
 
@@ -1179,7 +1182,10 @@ fn run_daemon(
         let mut do_reload = RELOAD_REQUESTED.swap(false, Ordering::AcqRel);
         let mut do_bat_refresh = false;
         if let Ok(mut st) = ipc_state.try_lock() {
-            st.prune_dead_pin();
+            if last_pin_prune.elapsed() >= Duration::from_secs(1) {
+                last_pin_prune = Instant::now();
+                st.prune_dead_pin();
+            }
             do_reload |= std::mem::take(&mut st.reload_pending);
             do_bat_refresh = std::mem::take(&mut st.battery_refresh_pending);
             cached.manual.clone_from(&st.manual);
@@ -1195,6 +1201,7 @@ fn run_daemon(
 
         if do_reload {
             store = ProfileStore::load_from_path(config_path);
+            cached.max_rgb_ovr = None;
             if let Ok(mut st) = ipc_state.lock() {
                 st.profiles = store.profiles.keys().cloned().collect();
                 st.tuned_profiles = store
@@ -1223,29 +1230,36 @@ fn run_daemon(
         }
 
         if ctrl.is_none()
-            && let Some(connected) = try_connect_controller(&store, &mut previous_candidate)
+            && last_connect_try.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
-            ctrl = Some(connected);
-            if virtual_pad.is_none()
-                && let Ok(uhid) = LinuxUhidBackend::open()
-                && let Ok(pad) =
-                    VirtualDualSense::create(uhid, [0x02, 0x53, 0x45, 0x4E, 0x53, 0x01])
-            {
-                virtual_pad = Some(pad);
+            last_connect_try = Some(Instant::now());
+            if let Some(connected) = try_connect_controller(&store, &mut previous_candidate) {
+                ctrl = Some(connected);
+                last_evdev_try = None;
+                if virtual_pad.is_none()
+                    && let Ok(uhid) = LinuxUhidBackend::open()
+                    && let Ok(pad) =
+                        VirtualDualSense::create(uhid, [0x02, 0x53, 0x45, 0x4E, 0x53, 0x01])
+                {
+                    virtual_pad = Some(pad);
+                }
             }
         }
 
         if ctrl.is_some()
             && evdev.is_none()
-            && let Some(cand) = discover_apex6_evdev().into_iter().next()
+            && last_evdev_try.is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
         {
-            match LinuxEvdevInput::open(&cand.path, !no_grab) {
-                Ok(reader) => {
-                    tracing::info!(path = %cand.path.display(), grabbed = !no_grab, "attached physical gamepad evdev");
-                    evdev = Some(reader);
-                }
-                Err(e) => {
-                    tracing::debug!(path = %cand.path.display(), error = %e, "evdev open/grab deferred");
+            last_evdev_try = Some(Instant::now());
+            if let Some(cand) = discover_apex6_evdev().into_iter().next() {
+                match LinuxEvdevInput::open(&cand.path, !no_grab) {
+                    Ok(reader) => {
+                        tracing::info!(path = %cand.path.display(), grabbed = !no_grab, "attached physical gamepad evdev");
+                        evdev = Some(reader);
+                    }
+                    Err(e) => {
+                        tracing::debug!(path = %cand.path.display(), error = %e, "evdev open/grab deferred");
+                    }
                 }
             }
         }
@@ -1292,8 +1306,15 @@ fn run_daemon(
                 tracing::warn!("controller disconnected; releasing evdev and waiting");
                 active_test = None;
                 motor_sched.clear();
+                rumble_low = 0;
+                rumble_high = 0;
+                left_fx = TriggerEffect::Off;
+                right_fx = TriggerEffect::Off;
+                left_trig_renderer = TriggerRenderer::default();
+                right_trig_renderer = TriggerRenderer::default();
                 evdev = None;
                 ctrl = None;
+                last_connect_try = Some(Instant::now());
                 continue;
             }
             if do_bat_refresh || last_battery_poll.elapsed() >= Duration::from_secs(15) {
@@ -1480,7 +1501,11 @@ fn run_daemon(
                 }
             }
         }
-        let sleep_for = motor_sched.sleep_duration(Instant::now());
+        let sleep_for = if ctrl.is_none() && virtual_pad.is_none() {
+            Duration::from_millis(50)
+        } else {
+            motor_sched.sleep_duration(Instant::now())
+        };
         if !sleep_for.is_zero() {
             std::thread::sleep(sleep_for);
         }

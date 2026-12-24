@@ -13,12 +13,13 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT,
-    WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HWND,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, ReadFile, WriteFile};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::Threading::CreateMutexW;
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -26,10 +27,10 @@ use windows_sys::Win32::UI::Shell::{
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO,
-    KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostQuitMessage,
-    RegisterClassExW, SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WM_TIMER,
-    WNDCLASSEXW,
+    KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
+    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_NONOTIFY,
+    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DESTROY,
+    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
 };
 
 const PIPE_NAME: &str = r"\\.\pipe\sensed";
@@ -51,6 +52,7 @@ struct TrayApp {
     polled: PolledState,
     hicon: HICON,
     last_visual: Option<IconVisualState>,
+    taskbar_created_msg: u32,
 }
 
 thread_local! {
@@ -58,6 +60,7 @@ thread_local! {
         polled: PolledState::default(),
         hicon: null_mut(),
         last_visual: None,
+        taskbar_created_msg: 0,
     });
 }
 
@@ -299,6 +302,7 @@ fn show_context_menu(hwnd: HWND) {
         )
     };
     unsafe {
+        let _ = PostMessageW(hwnd, WM_NULL, 0, 0);
         let _ = DestroyMenu(menu);
     }
     if cmd <= 0 {
@@ -318,7 +322,12 @@ fn show_context_menu(hwnd: HWND) {
         }
         ID_RESTART => {
             let _ = send_pipe("daemon.stop");
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            for _ in 0..30 {
+                if send_pipe("status.get").is_none() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
             spawn_daemon();
         }
         ID_QUIT => unsafe {
@@ -340,6 +349,11 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let taskbar_msg = APP.with(|cell| cell.borrow().taskbar_created_msg);
+    if taskbar_msg != 0 && msg == taskbar_msg {
+        refresh_tray(hwnd, true);
+        return 0;
+    }
     match msg {
         WM_TRAYICON => {
             let ev = u32::try_from(lparam & 0xFFFF).unwrap_or(0);
@@ -376,6 +390,19 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let mutex_name = to_wide(r"Local\sensed-tray-singleton");
+    let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
+    if !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            let _ = CloseHandle(mutex);
+        }
+        return Ok(());
+    }
+
+    let taskbar_name = to_wide("TaskbarCreated");
+    let taskbar_msg = unsafe { RegisterWindowMessageW(taskbar_name.as_ptr()) };
+    APP.with(|cell| cell.borrow_mut().taskbar_created_msg = taskbar_msg);
+
     let class_name = to_wide("SensedTrayWindow");
     let hinstance = unsafe { GetModuleHandleW(null()) };
     let mut wc: WNDCLASSEXW = unsafe { std::mem::zeroed() };
@@ -403,7 +430,17 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     };
     if hwnd.is_null() {
+        if !mutex.is_null() {
+            unsafe {
+                let _ = CloseHandle(mutex);
+            }
+        }
         return Err("CreateWindowExW failed".into());
+    }
+
+    // Zero-setup UX: automatically start the background daemon once if it isn't running yet.
+    if poll_state_sync().status.is_none() {
+        spawn_daemon();
     }
 
     refresh_tray(hwnd, true);
@@ -416,6 +453,11 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         unsafe {
             let _ = TranslateMessage(&raw const msg);
             let _ = DispatchMessageW(&raw const msg);
+        }
+    }
+    if !mutex.is_null() {
+        unsafe {
+            let _ = CloseHandle(mutex);
         }
     }
     Ok(())

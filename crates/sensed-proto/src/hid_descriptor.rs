@@ -84,13 +84,18 @@ pub const HID_REPORT_DESCRIPTOR: &[u8] = &[
     0x01,
     0x81,
     0x42, // Input (Data,Var,Abs,Null)
-    // Byte 8 high nibble + Byte 9 + Byte 10 bits 0..1: 14 gamepad buttons
+    // Reset Physical Min/Max so (0, 315) does not leak onto Buttons/Output/Features.
+    0x35,
+    0x00, // Physical Minimum (0)
+    0x45,
+    0x00, // Physical Maximum (0)
+    // Byte 8 high nibble + Byte 9 + Byte 10 bits 0..2: 15 gamepad buttons (incl. Mute)
     0x05,
     0x09, // Usage Page (Button)
     0x19,
     0x01, // Usage Minimum (1)
     0x29,
-    0x0E, // Usage Maximum (14)
+    0x0F, // Usage Maximum (15)
     0x15,
     0x00,
     0x25,
@@ -98,12 +103,12 @@ pub const HID_REPORT_DESCRIPTOR: &[u8] = &[
     0x75,
     0x01,
     0x95,
-    0x0E,
+    0x0F,
     0x81,
     0x02, // Input (Data,Var,Abs)
-    // Byte 10 bits 2..7: 6 bits padding for exact byte alignment
+    // Byte 10 bits 3..7: 5 bits padding for exact byte alignment
     0x75,
-    0x06,
+    0x05,
     0x95,
     0x01,
     0x81,

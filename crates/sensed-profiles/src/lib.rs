@@ -424,8 +424,10 @@ pub fn extract_tasklist_names(csv: &str) -> Vec<String> {
 #[cfg(windows)]
 #[must_use]
 pub fn scan_proc_for_profile(store: &ProfileStore) -> Option<String> {
+    use std::os::windows::process::CommandExt;
     let output = std::process::Command::new("tasklist")
         .args(["/FO", "CSV", "/NH"])
+        .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .output()
         .ok()?;
     if !output.status.success() {
@@ -472,7 +474,11 @@ pub fn save_profile_to_disk(
         ));
     }
     let (target, content) = if slug == "default" {
-        let orig = fs::read_to_string(config_path).unwrap_or_default();
+        let orig = match fs::read_to_string(config_path) {
+            Ok(s) => s,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
         (
             config_path.to_path_buf(),
             toml_mini::patch_toml_haptics(&orig, prof, true),

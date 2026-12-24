@@ -36,10 +36,10 @@ source or an extracted release archive):
 ```
 
 ### Windows
-Extract the release `.zip` and **double-click `install.cmd`** — it installs
-`sensed`, automatically sets up `usbip-win2` (virtual DualSense driver) and
-`HidHide` (prevents double input), and launches the tray icon. See
-[docs/WINDOWS.md](docs/WINDOWS.md) for details.
+Extract the release `.zip`, plug in your controller, and **double-click
+`install.cmd`** — it installs `sensed`, auto-installs & configures `usbip-win2`
+and `HidHide`, and starts the tray icon & daemon automatically. Replug once and
+play. See [docs/WINDOWS.md](docs/WINDOWS.md) for details.
 
 ## Documentation
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — technical architecture, crates, DSP pipeline, and dev checks

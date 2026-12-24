@@ -64,13 +64,25 @@ impl TransientShaper {
         side: ShaperSide,
     ) -> [f64; 16] {
         let mut out = [0.0_f64; 16];
-        let mut target = if input_unit > 0.0 {
-            input_unit.clamp(0.0, 1.0).powf(cfg.gamma.clamp(0.2, 2.0))
+        let gamma = if cfg.gamma.is_finite() {
+            cfg.gamma.clamp(0.2, 2.0)
+        } else {
+            0.5
+        };
+        let mut target = if input_unit.is_finite() && input_unit > 0.0 {
+            input_unit.clamp(0.0, 1.0).powf(gamma)
         } else {
             0.0
         };
+        if !self.env.is_finite() {
+            self.env = 0.0;
+        }
         if target > 0.05 {
-            self.hold_remaining_ms = cfg.hold_ms.clamp(0.0, 200.0);
+            self.hold_remaining_ms = if cfg.hold_ms.is_finite() {
+                cfg.hold_ms.clamp(0.0, 200.0)
+            } else {
+                0.0
+            };
         } else if self.hold_remaining_ms > 0.0 {
             self.hold_remaining_ms = (self.hold_remaining_ms - 8.0).max(0.0);
             target = target.max(self.env);
@@ -93,6 +105,9 @@ impl TransientShaper {
         if amp <= 0.5 {
             return out;
         }
+        let two_pi = 2.0 * PI;
+        let step_p = two_pi * side.primary_hz / 2000.0;
+        let step_h = two_pi * side.harmonic_hz / 2000.0;
         for sample in &mut out {
             let carrier = if cfg.enabled {
                 self.phase_primary.sin() * side.primary_weight
@@ -101,10 +116,14 @@ impl TransientShaper {
                 self.phase_primary.sin()
             };
             *sample = carrier * amp;
-            self.phase_primary =
-                (self.phase_primary + 2.0 * PI * side.primary_hz / 2000.0) % (2.0 * PI);
-            self.phase_harmonic =
-                (self.phase_harmonic + 2.0 * PI * side.harmonic_hz / 2000.0) % (2.0 * PI);
+            self.phase_primary += step_p;
+            while self.phase_primary >= two_pi {
+                self.phase_primary -= two_pi;
+            }
+            self.phase_harmonic += step_h;
+            while self.phase_harmonic >= two_pi {
+                self.phase_harmonic -= two_pi;
+            }
         }
         out
     }

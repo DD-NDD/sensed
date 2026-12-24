@@ -89,12 +89,16 @@ impl TriggerArbiter {
                 }
             }
             (true, true) => match policy {
-                DualPolicy::Mix | DualPolicy::Firmware => ArbiterDecision {
-                    route: TriggerRoute::Both,
-                    left_weight: 1.0,
-                    right_weight: 1.0,
-                },
+                DualPolicy::Mix | DualPolicy::Firmware => {
+                    self.owner = Some(TriggerRoute::Both);
+                    ArbiterDecision {
+                        route: TriggerRoute::Both,
+                        left_weight: 1.0,
+                        right_weight: 1.0,
+                    }
+                }
                 DualPolicy::WeightedMix => {
+                    self.owner = Some(TriggerRoute::Both);
                     let (lw, rw) = match (input.left_burst, input.right_burst) {
                         (true, false) => (1.0, 0.35),
                         (false, true) => (0.35, 1.0),

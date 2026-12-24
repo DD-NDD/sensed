@@ -33,7 +33,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     WriteFile,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-use windows_sys::Win32::System::Threading::{CreateEventW, GetCurrentProcess, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, GetCurrentProcess, ResetEvent, WaitForSingleObject,
+};
 use windows_sys::Win32::UI::Input::XboxController::{
     XINPUT_GAMEPAD_A, XINPUT_GAMEPAD_B, XINPUT_GAMEPAD_BACK, XINPUT_GAMEPAD_DPAD_DOWN,
     XINPUT_GAMEPAD_DPAD_LEFT, XINPUT_GAMEPAD_DPAD_RIGHT, XINPUT_GAMEPAD_DPAD_UP,
@@ -59,18 +61,19 @@ impl Drop for OwnedHandle {
     }
 }
 
-/// Windows vendor HID transport using overlapped I/O so Reader and Writer actors
-/// never deadlock on the same device handle.
+/// Windows vendor HID transport using persistent heap-allocated overlapped I/O
+/// so Reader and Writer actors never deadlock or trigger stack `OVERLAPPED` UAF.
 pub struct WindowsHidTransport {
     handle: Arc<OwnedHandle>,
     read_event: OwnedHandle,
     write_event: OwnedHandle,
+    read_ov: Box<OVERLAPPED>,
     read_pending: bool,
-    read_buf: [u8; 64],
+    read_buf: Box<[u8; 64]>,
 }
 
-// SAFETY: `WindowsHidTransport` owns separate overlapped events per instance and
-// shares the underlying `HANDLE` safely via `Arc<OwnedHandle>`.
+// SAFETY: `WindowsHidTransport` owns separate overlapped events, heap-allocated
+// `OVERLAPPED`, and buffer per instance; the `HANDLE` is shared via `Arc<OwnedHandle>`.
 unsafe impl Send for WindowsHidTransport {}
 
 impl WindowsHidTransport {
@@ -98,12 +101,15 @@ impl WindowsHidTransport {
         }
         let read_event = create_manual_event()?;
         let write_event = create_manual_event()?;
+        let mut read_ov: Box<OVERLAPPED> = Box::new(unsafe { zeroed() });
+        read_ov.hEvent = read_event.0;
         Ok(Self {
             handle: Arc::new(OwnedHandle(raw)),
             read_event,
             write_event,
+            read_ov,
             read_pending: false,
-            read_buf: [0_u8; 64],
+            read_buf: Box::new([0_u8; 64]),
         })
     }
 
@@ -130,19 +136,43 @@ impl WindowsHidTransport {
         if ok == 0 {
             return Err(io::Error::last_os_error());
         }
+        let read_event = create_manual_event()?;
+        let write_event = create_manual_event()?;
+        let mut read_ov: Box<OVERLAPPED> = Box::new(unsafe { zeroed() });
+        read_ov.hEvent = read_event.0;
         Ok(Self {
             handle: Arc::new(OwnedHandle(dup)),
-            read_event: create_manual_event()?,
-            write_event: create_manual_event()?,
+            read_event,
+            write_event,
+            read_ov,
             read_pending: false,
-            read_buf: [0_u8; 64],
+            read_buf: Box::new([0_u8; 64]),
         })
     }
 }
 
+impl Drop for WindowsHidTransport {
+    fn drop(&mut self) {
+        if self.read_pending {
+            let mut transferred = 0_u32;
+            // SAFETY: Cancel and wait synchronously before dropping `read_ov`/`read_buf`.
+            unsafe {
+                let _ = CancelIoEx(self.handle.0, &raw const *self.read_ov);
+                let _ = GetOverlappedResult(
+                    self.handle.0,
+                    &raw const *self.read_ov,
+                    &raw mut transferred,
+                    1,
+                );
+            }
+            self.read_pending = false;
+        }
+    }
+}
+
 fn create_manual_event() -> io::Result<OwnedHandle> {
-    // SAFETY: Null security attributes and name create a private auto-reset event.
-    let ev = unsafe { CreateEventW(null(), 0, 0, null()) };
+    // SAFETY: Private manual-reset event (`bManualReset = 1`) as required by Win32 overlapped I/O.
+    let ev = unsafe { CreateEventW(null(), 1, 0, null()) };
     if ev.is_null() {
         return Err(io::Error::last_os_error());
     }
@@ -153,6 +183,9 @@ impl HidTransport for WindowsHidTransport {
     fn write_report(&mut self, report: &[u8; REPORT_LEN]) -> io::Result<()> {
         let mut ov: OVERLAPPED = unsafe { zeroed() };
         ov.hEvent = self.write_event.0;
+        unsafe {
+            let _ = ResetEvent(self.write_event.0);
+        }
         let mut written: u32 = 0;
         let len = u32::try_from(report.len()).unwrap_or(33);
         // SAFETY: `report` and `ov` stay valid until `GetOverlappedResult` completes.
@@ -168,18 +201,18 @@ impl HidTransport for WindowsHidTransport {
         if ok != 0 {
             return Ok(());
         }
-        // SAFETY: Reading last Win32 error immediately after `WriteFile`.
         let err = unsafe { GetLastError() };
         if err != ERROR_IO_PENDING {
             return Err(io::Error::from_raw_os_error(
                 i32::try_from(err).unwrap_or(5),
             ));
         }
-        // Bound write wait so unplugging never hangs the 2 kHz writer thread.
         let wait = unsafe { WaitForSingleObject(self.write_event.0, 100) };
         if wait != WAIT_OBJECT_0 {
+            // SAFETY: Wait synchronously for cancelled I/O before `ov` leaves stack.
             unsafe {
                 let _ = CancelIoEx(self.handle.0, &raw const ov);
+                let _ = GetOverlappedResult(self.handle.0, &raw const ov, &raw mut written, 1);
             }
             return Err(io::Error::new(io::ErrorKind::TimedOut, "HID write timeout"));
         }
@@ -192,21 +225,29 @@ impl HidTransport for WindowsHidTransport {
     }
 
     fn try_read_report(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        let mut ov: OVERLAPPED = unsafe { zeroed() };
-        ov.hEvent = self.read_event.0;
         let mut read_len: u32 = 0;
-        let cap = u32::try_from(self.read_buf.len()).unwrap_or(64);
-        // SAFETY: `self.read_buf` is owned by `self` and lives for the whole call.
-        let ok = unsafe {
-            ReadFile(
-                self.handle.0,
-                self.read_buf.as_mut_ptr(),
-                cap,
-                &raw mut read_len,
-                &raw mut ov,
-            )
-        };
-        if ok == 0 {
+        if !self.read_pending {
+            unsafe {
+                let _ = ResetEvent(self.read_event.0);
+            }
+            *self.read_ov = unsafe { zeroed() };
+            self.read_ov.hEvent = self.read_event.0;
+            let cap = u32::try_from(self.read_buf.len()).unwrap_or(64);
+            // SAFETY: `read_buf` and `read_ov` are heap-allocated and kept alive until completed/cancelled.
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.0,
+                    self.read_buf.as_mut_ptr(),
+                    cap,
+                    &raw mut read_len,
+                    &raw mut *self.read_ov,
+                )
+            };
+            if ok != 0 {
+                let n = (read_len as usize).min(buf.len()).min(self.read_buf.len());
+                buf[..n].copy_from_slice(&self.read_buf[..n]);
+                return Ok(n);
+            }
             let err = unsafe { GetLastError() };
             if err != ERROR_IO_PENDING {
                 return Err(io::Error::from_raw_os_error(
@@ -214,20 +255,22 @@ impl HidTransport for WindowsHidTransport {
                 ));
             }
             self.read_pending = true;
-            let wait = unsafe { WaitForSingleObject(self.read_event.0, 1) };
-            if wait != WAIT_OBJECT_0 {
-                unsafe {
-                    let _ = CancelIoEx(self.handle.0, &raw const ov);
-                }
-                self.read_pending = false;
-                return Ok(0);
-            }
-            let done =
-                unsafe { GetOverlappedResult(self.handle.0, &raw const ov, &raw mut read_len, 0) };
-            self.read_pending = false;
-            if done == 0 {
-                return Ok(0);
-            }
+        }
+        let wait = unsafe { WaitForSingleObject(self.read_event.0, 1) };
+        if wait != WAIT_OBJECT_0 {
+            return Ok(0);
+        }
+        let done = unsafe {
+            GetOverlappedResult(
+                self.handle.0,
+                &raw const *self.read_ov,
+                &raw mut read_len,
+                0,
+            )
+        };
+        self.read_pending = false;
+        if done == 0 {
+            return Ok(0);
         }
         let n = (read_len as usize).min(buf.len()).min(self.read_buf.len());
         buf[..n].copy_from_slice(&self.read_buf[..n]);
@@ -317,9 +360,7 @@ fn enumerate_hid_paths() -> Vec<Vec<u16>> {
             SetupDiEnumDeviceInterfaces(dev_info, null(), &raw const guid, idx, &raw mut if_data)
         };
         if ok == 0 {
-            if unsafe { GetLastError() } == ERROR_NO_MORE_ITEMS {
-                break;
-            }
+            let _ = unsafe { GetLastError() == ERROR_NO_MORE_ITEMS };
             break;
         }
         idx += 1;
@@ -334,7 +375,7 @@ fn enumerate_hid_paths() -> Vec<Vec<u16>> {
                 null_mut(),
             );
         }
-        if needed == 0 && unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
+        if needed == 0 || unsafe { GetLastError() } != ERROR_INSUFFICIENT_BUFFER {
             continue;
         }
         let words = (needed as usize).div_ceil(size_of::<u32>()).max(2);
@@ -443,8 +484,11 @@ pub fn discover_unsupported_gamepads(bound_container: Option<&str>) -> Vec<Unsup
 /// Converts a signed 16-bit `XInput` thumbstick axis into `0..=255` (`128` = center).
 #[must_use]
 pub fn xinput_axis_to_u8(raw: i16, invert: bool) -> u8 {
+    if raw == 0 {
+        return 128;
+    }
     let val = if invert {
-        -i32::from(raw) - 1
+        (-i32::from(raw)).clamp(-32_768, 32_767)
     } else {
         i32::from(raw)
     };
@@ -485,8 +529,9 @@ impl WindowsXInputReader {
         for slot in order {
             let rc = unsafe { XInputGetState(slot, &raw mut xi) };
             if rc == 0 {
+                let slot_changed = self.active_slot != Some(slot);
                 self.active_slot = Some(slot);
-                let changed = xi.dwPacketNumber != self.last_packet;
+                let changed = slot_changed || xi.dwPacketNumber != self.last_packet;
                 self.last_packet = xi.dwPacketNumber;
                 let g = xi.Gamepad;
                 let mut next = DualSenseInputState {
@@ -520,7 +565,12 @@ impl WindowsXInputReader {
                 return Ok(changed);
             }
         }
-        self.active_slot = None;
+        if self.active_slot.is_some() {
+            self.active_slot = None;
+            self.last_packet = 0;
+            self.state = DualSenseInputState::default();
+            return Ok(true);
+        }
         Ok(false)
     }
 }

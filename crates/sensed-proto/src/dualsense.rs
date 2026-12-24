@@ -58,6 +58,7 @@ impl OutputReport {
     #[must_use]
     pub const fn has_rumble(&self) -> bool {
         (self.flag0 & (FLAG0_RUMBLE | FLAG0_HAPTICS_SELECT)) != 0
+            || (self.flag2 & FLAG2_RUMBLE_V2) != 0
     }
 }
 

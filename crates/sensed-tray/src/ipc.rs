@@ -254,18 +254,21 @@ pub fn format_tooltip(state: &PolledState) -> (String, String) {
 /// Starts `sensed.service`.
 #[cfg(unix)]
 pub fn start_sensed_guarded() -> bool {
-    let _ = Command::new("systemctl")
-        .args(["--user", "start", "sensed.service"])
-        .spawn();
+    run_systemctl("start");
     true
 }
 
-/// Runs `systemctl --user <verb> sensed.service`.
+/// Runs `systemctl --user <verb> sensed.service` and reaps the child process cleanly.
 #[cfg(unix)]
 pub fn run_systemctl(verb: &str) {
-    let _ = Command::new("systemctl")
-        .args(["--user", verb, "sensed.service"])
-        .spawn();
+    let verb = verb.to_owned();
+    let _ = std::thread::Builder::new()
+        .name("sensed-tray-systemctl".to_owned())
+        .spawn(move || {
+            let _ = Command::new("systemctl")
+                .args(["--user", &verb, "sensed.service"])
+                .status();
+        });
 }
 
 #[cfg(test)]

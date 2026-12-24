@@ -76,7 +76,7 @@ function Install-WithWingetOrGitHub {
         if ($tmpFile.EndsWith(".msi")) {
             $proc = Start-Process -FilePath "msiexec.exe" -ArgumentList "/i `"$tmpFile`" /passive /norestart" -Wait -PassThru
         } else {
-            $proc = Start-Process -FilePath $tmpFile -ArgumentList "/passive /norestart" -Wait -PassThru
+            $proc = Start-Process -FilePath $tmpFile -ArgumentList "/SILENT /SUPPRESSMSGBOXES /NORESTART" -Wait -PassThru
         }
         Remove-Item $tmpFile -Force -ErrorAction SilentlyContinue
         if ($proc.ExitCode -eq 0 -or $proc.ExitCode -eq 3010) {
@@ -91,59 +91,174 @@ function Install-WithWingetOrGitHub {
     return $false
 }
 
-function Configure-HidHideRules {
+function Stop-SensedProcesses {
+    param([string]$SensedExePath)
+
+    if ($SensedExePath -and (Test-Path $SensedExePath)) {
+        try {
+            & $SensedExePath stop 2>$null | Out-Null
+            for ($i = 0; $i -lt 20; $i++) {
+                if (-not (Get-Process sensed -ErrorAction SilentlyContinue)) { break }
+                Start-Sleep -Milliseconds 150
+            }
+        } catch {}
+    }
+    Get-Process sensed-tray, sensed -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 250
+}
+
+function Invoke-HidHideCli {
     param(
+        [string]$CliPath,
+        [string[]]$ArgsList
+    )
+    & $CliPath @ArgsList | Out-Null
+    return $LASTEXITCODE
+}
+
+function Get-HidHideActionScript {
+    param(
+        [string]$Mode,
+        [string]$CliPath,
+        [string]$SensedExePath
+    )
+    $escCli = $CliPath.Replace("'", "''")
+    $escExe = $SensedExePath.Replace("'", "''")
+    if ($Mode -eq "uninstall") {
+        return @"
+`$ErrorActionPreference = 'Stop'
+`$cli = '$escCli'
+`$exe = '$escExe'
+`$rc = 0
+& `$cli --app-unreg "`$exe" | Out-Null
+if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE }
+`$raw = (& `$cli --dev-gaming 2>`$null) -join "``n"
+if (`$raw) {
+  try {
+    foreach (`$entry in (`$raw | ConvertFrom-Json)) {
+      `$entryName = [string]`$entry.friendlyName
+      `$devs = if (`$entry.devices) { `$entry.devices } else { @(`$entry) }
+      foreach (`$d in `$devs) {
+        `$name = if (`$d.friendlyName) { [string]`$d.friendlyName } else { `$entryName }
+        `$paths = @()
+        if (`$d.deviceInstancePath) { `$paths += [string]`$d.deviceInstancePath }
+        if (`$d.baseContainerDeviceInstancePath) { `$paths += [string]`$d.baseContainerDeviceInstancePath }
+        `$paths = `$paths | Select-Object -Unique
+        `$isApex = (`$name -match 'Flydigi APEX 6') -or (`$paths | Where-Object { `$_ -match 'VID_37D7&PID_2502' })
+        if (`$isApex) {
+          foreach (`$p in `$paths) {
+            & `$cli --dev-unhide "`$p" | Out-Null
+            if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE }
+          }
+        }
+      }
+    }
+  } catch { `$rc = 1 }
+}
+& `$cli --cloak-off | Out-Null
+if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE }
+exit `$rc
+"@
+    }
+    return @"
+`$ErrorActionPreference = 'Stop'
+`$cli = '$escCli'
+`$exe = '$escExe'
+`$rc = 0
+& `$cli --app-reg "`$exe" | Out-Null
+if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE }
+`$raw = (& `$cli --dev-gaming 2>`$null) -join "``n"
+`$hidCount = 0
+if (`$raw) {
+  try {
+    foreach (`$entry in (`$raw | ConvertFrom-Json)) {
+      `$entryName = [string]`$entry.friendlyName
+      `$devs = if (`$entry.devices) { `$entry.devices } else { @(`$entry) }
+      foreach (`$d in `$devs) {
+        `$name = if (`$d.friendlyName) { [string]`$d.friendlyName } else { `$entryName }
+        `$paths = @()
+        if (`$d.deviceInstancePath) { `$paths += [string]`$d.deviceInstancePath }
+        if (`$d.baseContainerDeviceInstancePath) { `$paths += [string]`$d.baseContainerDeviceInstancePath }
+        `$paths = `$paths | Select-Object -Unique
+        `$isApex = (`$name -match 'Flydigi APEX 6') -or (`$paths | Where-Object { `$_ -match 'VID_37D7&PID_2502' })
+        `$isDualSense = (`$name -match 'DualSense') -or (`$paths | Where-Object { `$_ -match 'VID_054C&PID_0CE6' })
+        if (`$isApex) {
+          foreach (`$p in `$paths) {
+            & `$cli --dev-hide "`$p" | Out-Null
+            if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE } else { `$hidCount++ }
+          }
+        } elseif (`$isDualSense) {
+          foreach (`$p in `$paths) {
+            & `$cli --dev-unhide "`$p" | Out-Null
+            if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE }
+          }
+        }
+      }
+    }
+  } catch { `$rc = 1 }
+}
+& `$cli --cloak-on | Out-Null
+if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE }
+if (`$rc -eq 0 -and `$hidCount -eq 0) { exit 2 }
+exit `$rc
+"@
+}
+
+function Invoke-HidHideSetup {
+    param(
+        [string]$Mode,
         [string]$CliPath,
         [string]$SensedExePath
     )
 
+    if (-not $CliPath) { return }
+    $label = if ($Mode -eq "uninstall") { "Removing HidHide rules" } else { "Configuring HidHide automatically" }
     Write-Host ""
-    Write-Host "Configuring HidHide automatically..." -ForegroundColor Cyan
+    Write-Host "$label..." -ForegroundColor Cyan
 
-    # Whitelist sensed.exe so it can still read the physical APEX 6 while games cannot.
-    & $CliPath --app-reg "$SensedExePath" | Out-Null
-
-    $raw = (& $CliPath --dev-gaming 2>$null) -join "`n"
-    $hidPhysical = 0
-    $unhidVirtual = 0
-    if ($raw) {
+    if (Test-IsAdmin) {
+        $scriptText = Get-HidHideActionScript -Mode $Mode -CliPath $CliPath -SensedExePath $SensedExePath
+        & ([scriptblock]::Create($scriptText))
+        $exitCode = $LASTEXITCODE
+    } else {
+        Write-Host "Requesting administrator permission for HidHide..." -ForegroundColor Cyan
+        $scriptText = Get-HidHideActionScript -Mode $Mode -CliPath $CliPath -SensedExePath $SensedExePath
+        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($scriptText))
         try {
-            $parsed = $raw | ConvertFrom-Json
-            foreach ($entry in $parsed) {
-                $devices = if ($entry.devices) { $entry.devices } else { @($entry) }
-                foreach ($dev in $devices) {
-                    $inst = [string]$dev.deviceInstancePath
-                    $name = [string]$dev.friendlyName
-                    if (-not $inst) { continue }
-                    if ($inst -match "VID_37D7&PID_2502" -or $name -match "Flydigi APEX 6") {
-                        & $CliPath --dev-hide "$inst" | Out-Null
-                        Write-Host "  Hidden physical pad: $name ($inst)" -ForegroundColor Green
-                        $hidPhysical++
-                    } elseif ($inst -match "VID_054C&PID_0CE6" -or $name -match "DualSense") {
-                        & $CliPath --dev-unhide "$inst" | Out-Null
-                        Write-Host "  Ensured virtual DualSense stays visible: $name" -ForegroundColor Green
-                        $unhidVirtual++
-                    }
-                }
-            }
+            $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList "-NoProfile -EncodedCommand $encoded" -Wait -PassThru
+            $exitCode = $proc.ExitCode
         } catch {
-            Write-Warning "Could not parse HidHideCLI device list JSON: $($_.Exception.Message)"
+            Write-Warning "Skipped HidHide step (UAC cancelled or failed): $($_.Exception.Message)"
+            return
         }
     }
 
-    & $CliPath --cloak-on | Out-Null
-    Write-Host "  Whitelisted: $SensedExePath" -ForegroundColor Green
-    Write-Host "  Enabled HidHide device hiding (--cloak-on)." -ForegroundColor Green
-    if ($hidPhysical -eq 0) {
-        Write-Warning "No Flydigi APEX 6 detected during HidHide setup. Connect it, then re-run install.cmd (or hide only Flydigi APEX 6 in HidHide)."
-    }
-    if ($unhidVirtual -gt 0 -or $hidPhysical -gt 0) {
-        Write-Host "  Unplug/replug (or power-cycle) your controller once so HidHide rules take effect." -ForegroundColor Yellow
+    if ($Mode -eq "uninstall") {
+        if ($exitCode -eq 0) {
+            Write-Host "Cleaned up HidHide rules (unregistered sensed.exe, unhid APEX 6, disabled hiding)." -ForegroundColor Green
+        } else {
+            Write-Warning "HidHide cleanup returned exit code $exitCode. Check HidHide if your controller stays hidden."
+        }
+    } else {
+        if ($exitCode -eq 0) {
+            Write-Host "Configured HidHide automatically (whitelisted sensed.exe, hid APEX 6, kept DualSense visible, enabled hiding)." -ForegroundColor Green
+            Write-Host "Unplug/replug (or power-cycle) your controller once so HidHide rules take effect." -ForegroundColor Yellow
+        } elseif ($exitCode -eq 2) {
+            Write-Warning "HidHide enabled, but no Flydigi APEX 6 was connected during setup. Plug it in and re-run install.cmd."
+        } else {
+            Write-Warning "HidHide auto-configuration returned exit code $exitCode."
+        }
     }
 }
 
+$sensedExe = Join-Path $BinDir "sensed.exe"
+
 if ($Uninstall) {
-    Get-Process sensed-tray, sensed -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Stop-SensedProcesses -SensedExePath $sensedExe
+    $hidHideCli = Get-HidHideCliPath
+    if ($hidHideCli -and -not $SkipHidHideConfig) {
+        Invoke-HidHideSetup -Mode "uninstall" -CliPath $hidHideCli -SensedExePath $sensedExe
+    }
     if (Test-Path $StartupShortcut) { Remove-Item $StartupShortcut -Force }
     if (Test-Path $BinDir) { Remove-Item $BinDir -Recurse -Force }
     Write-Host "Removed sensed binaries and startup shortcut. Config kept at $ConfigDir"
@@ -162,9 +277,8 @@ $SourceBin = if (Test-Path (Join-Path $RootDir "bin\sensed.exe")) {
     throw "Could not find sensed.exe. Extract the release zip and run install.cmd."
 }
 
-# Stop any older running instance so executables can be updated cleanly
-Get-Process sensed-tray, sensed -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Start-Sleep -Milliseconds 300
+# Stop any older running instance gracefully so executables can be updated cleanly
+Stop-SensedProcesses -SensedExePath $sensedExe
 
 New-Item -ItemType Directory -Force $BinDir, $ProfilesDir | Out-Null
 foreach ($exe in @("sensed.exe", "sensed-run.exe", "sensed-tray.exe")) {
@@ -218,50 +332,8 @@ if (-not $SkipDrivers) {
 }
 
 $hidHideCli = Get-HidHideCliPath
-$sensedExe = Join-Path $BinDir "sensed.exe"
 if (-not $SkipHidHide -and -not $SkipHidHideConfig -and $hidHideCli) {
-    if (Test-IsAdmin) {
-        Configure-HidHideRules -CliPath $hidHideCli -SensedExePath $sensedExe
-    } else {
-        Write-Host ""
-        Write-Host "Requesting administrator permission to configure HidHide automatically..." -ForegroundColor Cyan
-        $helperLines = @(
-            "`$cli = '$($hidHideCli.Replace("'", "''"))'",
-            "`$exe = '$($sensedExe.Replace("'", "''"))'",
-            "& `$cli --app-reg `"`$exe`" | Out-Null",
-            "`$raw = (& `$cli --dev-gaming 2>`$null) -join `"``n`"",
-            "if (`$raw) {",
-            "  try {",
-            "    foreach (`$entry in (`$raw | ConvertFrom-Json)) {",
-            "      `$devs = if (`$entry.devices) { `$entry.devices } else { @(`$entry) }",
-            "      foreach (`$d in `$devs) {",
-            "        `$inst = [string]`$d.deviceInstancePath",
-            "        `$name = [string]`$d.friendlyName",
-            "        if (-not `$inst) { continue }",
-            "        if (`$inst -match 'VID_37D7&PID_2502' -or `$name -match 'Flydigi APEX 6') {",
-            "          & `$cli --dev-hide `"`$inst`" | Out-Null",
-            "        } elseif (`$inst -match 'VID_054C&PID_0CE6' -or `$name -match 'DualSense') {",
-            "          & `$cli --dev-unhide `"`$inst`" | Out-Null",
-            "        }",
-            "      }",
-            "    }",
-            "  } catch {}",
-            "}",
-            "& `$cli --cloak-on | Out-Null"
-        )
-        $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes(($helperLines -join "`n")))
-        try {
-            $proc = Start-Process -FilePath "powershell.exe" -Verb RunAs -ArgumentList "-NoProfile -EncodedCommand $encoded" -Wait -PassThru
-            if ($proc.ExitCode -eq 0) {
-                Write-Host "Configured HidHide automatically (whitelisted sensed.exe, hid APEX 6, kept DualSense visible, enabled hiding)." -ForegroundColor Green
-                Write-Host "Unplug/replug (or power-cycle) your controller once so HidHide rules take effect." -ForegroundColor Yellow
-            } else {
-                Write-Warning "Elevated HidHide configuration exited with code $($proc.ExitCode)."
-            }
-        } catch {
-            Write-Warning "Skipped HidHide auto-configuration (UAC cancelled or failed): $($_.Exception.Message)"
-        }
-    }
+    Invoke-HidHideSetup -Mode "configure" -CliPath $hidHideCli -SensedExePath $sensedExe
 }
 
 if (-not $NoStartupShortcut) {
@@ -284,7 +356,7 @@ if ($driverInstalledNow) {
 Write-Host "Tip: For games with controller-speaker routing (phone/GPS/radio), set Controller speaker to 'Main output' in game settings."
 
 if (-not $NoLaunch) {
-    Write-Host "Starting sensed-tray.exe..."
+    Write-Host "Starting sensed-tray.exe (daemon starts automatically in the background)..."
     Start-Process -FilePath (Join-Path $BinDir "sensed-tray.exe") -WorkingDirectory $BinDir
-    Write-Host "Look for the sensed icon in your system tray (bottom-right), click it, and choose 'Start'." -ForegroundColor Green
+    Write-Host "Done! The sensed icon in your system tray (bottom-right) shows live controller status and profiles." -ForegroundColor Green
 }

@@ -26,28 +26,37 @@ Because Windows has no built-in `/dev/uhid`, `sensed` hosts a clean-room
 2. **Recommended — `HidHide`**: hide your physical Xbox/XInput controller from
    games so they only see the virtual DualSense (no double input).
 
-## Install (1-Click from Release `.zip`)
+## Install (Zero-Setup — 1 Click)
 1. Download `sensed-<version>-x86_64-pc-windows-msvc.zip` from GitHub Releases
-   and extract it.
-2. **Double-click `install.cmd`** (or run `.\scripts\install-windows.ps1` in
+   and extract it anywhere.
+2. Make sure your **Flydigi APEX 6 Pro** is plugged in (or its 2.4 GHz dongle is
+   connected) so HidHide can detect and hide it on the first run.
+3. **Double-click `install.cmd`** (or run `.\scripts\install-windows.ps1` in
    PowerShell). It automatically:
    - Installs `sensed.exe`, `sensed-run.exe`, and `sensed-tray.exe` to
      `%LOCALAPPDATA%\sensed\bin` (with default config in `%APPDATA%\sensed`).
-   - Checks and auto-installs **`usbip-win2`** (required signed virtual USB
-     DualSense driver) and **`HidHide`** (recommended to prevent double input)
-     via `winget` — with direct GitHub Releases fallback if `winget` is missing.
-   - Automatically configures **`HidHide`** via `HidHideCLI.exe` (whitelists
+   - Checks and auto-installs **`usbip-win2`** (signed virtual USB DualSense
+     driver) and **`HidHide`** (prevents double controller input) via `winget`,
+     with direct GitHub Releases fallback if `winget` is missing.
+   - Silently configures **`HidHide`** via `HidHideCLI.exe` (whitelists
      `sensed.exe`, hides only `Flydigi APEX 6`, keeps virtual `DualSense`
-     visible, and enables device hiding — asks UAC once if not elevated).
-   - Adds a Startup shortcut and launches `sensed-tray.exe`.
-3. *(If a new driver was installed, reboot once if Windows prompts. Unplug/replug
-   your controller once so HidHide rules take effect.)*
-4. Click the **`sensed`** icon in the system tray (bottom-right) and choose
-   **Start**.
-5. **In-game tip:** If a game routes phone calls / GPS / radio to the DualSense
-   controller speaker, set **Controller speaker → Main output** (since APEX 6 Pro
-   has no built-in speaker). Keep the Windows playback volume for **DualSense
-   Wireless Controller** at **100%** (sensed now reports `0 dB` unmuted by default).
+     visible, and enables device hiding — one UAC prompt if not elevated).
+   - Adds a Windows Startup shortcut and launches **`sensed-tray.exe`**, which
+     **automatically starts `sensed.exe` in the background** (no manual click
+     to start needed).
+4. **Unplug and replug** your controller (or power-cycle it) once so HidHide
+   rules take effect. *(If a new driver was installed, reboot once if Windows
+   prompts.)*
+5. **In-game audio tip:** If a game routes phone calls / GPS / radio to the
+   DualSense controller speaker, set **Controller speaker → Main output** (since
+   APEX 6 Pro has no built-in speaker). Keep the Windows playback volume for
+   **DualSense Wireless Controller** at **100%** (`sensed` reports `0 dB`
+   unmuted by default).
+
+> **Tip:** Right-click the `sensed` tray icon (bottom-right) to switch profiles
+> (e.g. `action-shooter`), test vibration, or restart the daemon. If you run
+> `install.cmd` before plugging in the controller, just run `install.cmd` once
+> more after plugging it in so HidHide hides the physical pad.
 
 ### Optional Installer Flags
 ```powershell
@@ -80,6 +89,10 @@ $env:RUST_LOG = "info"
 ```powershell
 .\scripts\install-windows.ps1 -Uninstall
 ```
+Uninstall stops `sensed` cleanly, removes binaries and the Startup shortcut, and
+automatically cleans up HidHide rules (unregisters `sensed.exe`, unhides
+`Flydigi APEX 6`, and disables device hiding) so your controller works normally
+right away.
 
 ## Building from Source on Windows
 ```powershell

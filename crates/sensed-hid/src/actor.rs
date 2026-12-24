@@ -275,6 +275,7 @@ impl RgbStateMachine {
         if let Some(prev) = self.last_color
             && color_within_tolerance(prev, color, self.cfg.color_tolerance)
         {
+            self.pending_color = None;
             return;
         }
         self.pending_color = Some(color);
@@ -322,6 +323,10 @@ impl RgbStateMachine {
             && Instant::now() >= self.next_ready_at
             && let Some(color) = self.pending_color
         {
+            if !telemetry.rgb_enabled.load(Ordering::Acquire) {
+                self.pending_color = None;
+                return;
+            }
             let max_w = telemetry.max_rgb_writes.load(Ordering::Acquire);
             if max_w > 0 && telemetry.rgb_writes.load(Ordering::Acquire) >= max_w {
                 telemetry.set_rgb_state(RgbState::PausedAtLimit);
@@ -371,7 +376,10 @@ impl RgbStateMachine {
                         if let Some(parent) = self.cfg.backup_path.parent() {
                             let _ = fs::create_dir_all(parent);
                         }
-                        let _ = fs::write(&self.cfg.backup_path, &buf);
+                        let tmp_path = self.cfg.backup_path.with_extension("bin.tmp");
+                        if fs::write(&tmp_path, &buf).is_ok() {
+                            let _ = fs::rename(&tmp_path, &self.cfg.backup_path);
+                        }
                         self.backup = Some(buf);
                     }
                 }
@@ -415,7 +423,11 @@ impl RgbStateMachine {
         let take = blk.data.len().min(expected_len.saturating_sub(buf.len()));
         buf.extend_from_slice(&blk.data[..take]);
         if buf.len() < expected_len {
-            let next_idx = index.saturating_add(1);
+            if index == u8::MAX {
+                self.fail_non_fatal(writer, telemetry);
+                return;
+            }
+            let next_idx = index + 1;
             if writer
                 .write_report(&build_ram_read_request(RAM_LIGHTING_ID, next_idx))
                 .is_err()
@@ -545,6 +557,7 @@ impl RgbStateMachine {
                 if info.status != 0
                     || info.ram_id != RAM_LIGHTING_ID
                     || info.length == 0
+                    || info.length > 4096
                     || writer
                         .write_report(&build_ram_read_request(RAM_LIGHTING_ID, 0))
                         .is_err()
