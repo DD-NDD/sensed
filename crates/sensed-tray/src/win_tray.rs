@@ -231,6 +231,17 @@ fn spawn_daemon() {
         .spawn();
 }
 
+fn restart_daemon() {
+    let _ = send_pipe("daemon.stop");
+    for _ in 0..30 {
+        if send_pipe("status.get").is_none() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    spawn_daemon();
+}
+
 fn show_context_menu(hwnd: HWND) {
     let snapshot = APP.with(|cell| cell.borrow().polled.clone());
     let st_opt = snapshot.status.as_ref();
@@ -320,16 +331,7 @@ fn show_context_menu(hwnd: HWND) {
         ID_STOP => {
             let _ = send_pipe("daemon.stop");
         }
-        ID_RESTART => {
-            let _ = send_pipe("daemon.stop");
-            for _ in 0..30 {
-                if send_pipe("status.get").is_none() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            spawn_daemon();
-        }
+        ID_RESTART => restart_daemon(),
         ID_QUIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
