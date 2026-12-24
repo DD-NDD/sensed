@@ -73,7 +73,7 @@ impl IconVisualState {
 
     /// Returns a coarse key for change detection that ignores harmless 1% battery drops
     /// when deciding whether to emit attention signals.
-    #[cfg(any(unix, test))]
+    #[cfg(unix)]
     #[must_use]
     pub const fn attention_key(self) -> u8 {
         match self.primary {
