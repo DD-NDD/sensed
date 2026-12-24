@@ -1,14 +1,23 @@
-//! `sensed-tray` — minimal KDE Plasma `StatusNotifierItem` tray indicator for `sensed`.
+//! `sensed-tray` — Apple/SF-Symbols-inspired KDE Plasma `StatusNotifierItem` tray indicator.
 //!
-//! Shows only what gamers care about: controller connection & battery, active
-//! profile selector, quick vibration test, and Start / Restart / Stop actions.
+//! Features:
+//! - Borderless monochrome 2×-supersampled SDF glyph with integrated battery bar
+//! - Auto panel-luminance ink detection (Breeze Dark / Light / Twilight)
+//! - Flat, calm, zero-icon `dbusmenu` with native radio bullets and 1-line version footer
+//! - Automatic `StatusNotifierWatcher` recovery across `plasmashell` restarts.
 
 use crate::icon::render_icon_pixmap_set;
 use crate::ipc::{
-    PolledState, format_about_label, format_header, format_subtitle, format_tooltip,
-    menu_status_icons, poll_state, run_systemctl, send_ipc, short_model_name, start_sensed_guarded,
+    INLINE_PROFILE_LIMIT, PolledState, format_footer_label, format_header,
+    format_profile_submenu_label, format_subtitle, format_tooltip, humanize_profile_name,
+    poll_state, run_systemctl, send_ipc, short_model_name, start_sensed_guarded,
+};
+use crate::update::{
+    CHECK_INTERVAL, INITIAL_CHECK_DELAY, UpdateInfo, check_latest_release, open_release_page,
 };
 use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use zbus::connection::Builder;
@@ -23,53 +32,46 @@ const ID_HEADER: i32 = 1;
 const ID_SUBTITLE: i32 = 6;
 const ID_SEP_1: i32 = 2;
 const ID_PROFILE_AUTO: i32 = 10;
+const ID_PROFILE_SUBMENU: i32 = 11;
 const ID_SEP_2: i32 = 3;
 const ID_TEST_VIBRATE: i32 = 20;
-const ID_SEP_3: i32 = 4;
-const ID_START: i32 = 30;
 const ID_RESTART: i32 = 31;
 const ID_STOP: i32 = 32;
-const ID_SEP_4: i32 = 5;
+const ID_START: i32 = 30;
+const ID_SEP_3: i32 = 4;
 const ID_ABOUT: i32 = 41;
 const ID_QUIT: i32 = 40;
+const ID_PROFILE_BASE: i32 = 1000;
 
 type MenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
 type ToolTipPayload = (String, Vec<(i32, i32, Vec<u8>)>, String, String);
 
-/// Collision-safe dynamic ID registry using FNV-1a 32-bit in `[10_000..=i32::MAX]`.
-#[derive(Debug, Default)]
 struct StableIdRegistry {
     key_to_id: HashMap<String, i32>,
     id_to_key: HashMap<i32, String>,
+    next_id: i32,
+}
+
+impl Default for StableIdRegistry {
+    fn default() -> Self {
+        Self {
+            key_to_id: HashMap::new(),
+            id_to_key: HashMap::new(),
+            next_id: ID_PROFILE_BASE,
+        }
+    }
 }
 
 impl StableIdRegistry {
-    const BASE: u32 = 10_000;
-    const SPAN: u32 = (i32::MAX as u32) - Self::BASE + 1;
-
-    fn fnv1a(key: &str) -> u32 {
-        let mut h: u32 = 0x811C_9DC5;
-        for b in key.bytes() {
-            h ^= u32::from(b);
-            h = h.wrapping_mul(0x0100_0193);
-        }
-        h
-    }
-
     fn id_for(&mut self, key: &str) -> i32 {
-        if let Some(&existing) = self.key_to_id.get(key) {
-            return existing;
+        if let Some(&id) = self.key_to_id.get(key) {
+            return id;
         }
-        let mut offset = Self::fnv1a(key) % Self::SPAN;
-        loop {
-            let candidate = i32::try_from(Self::BASE + offset).unwrap_or(10_000);
-            if !self.id_to_key.contains_key(&candidate) {
-                self.key_to_id.insert(key.to_owned(), candidate);
-                self.id_to_key.insert(candidate, key.to_owned());
-                return candidate;
-            }
-            offset = (offset + 1) % Self::SPAN;
-        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        self.key_to_id.insert(key.to_owned(), id);
+        self.id_to_key.insert(id, key.to_owned());
+        id
     }
 
     fn key_for(&self, id: i32) -> Option<&str> {
@@ -78,28 +80,20 @@ impl StableIdRegistry {
 }
 
 fn ov_str(s: impl Into<String>) -> OwnedValue {
-    Value::from(s.into()).try_into().expect("str")
+    Value::from(s.into()).try_into().expect("string OwnedValue")
 }
 
 fn ov_bool(b: bool) -> OwnedValue {
-    Value::from(b).try_into().expect("bool")
+    Value::from(b).try_into().expect("bool OwnedValue")
 }
 
 fn ov_i32(n: i32) -> OwnedValue {
-    Value::from(n).try_into().expect("i32")
+    Value::from(n).try_into().expect("i32 OwnedValue")
 }
 
-fn item_label_icon(
-    id: i32,
-    label: impl Into<String>,
-    icon_name: Option<&str>,
-    enabled: bool,
-) -> MenuItem {
+fn item_label(id: i32, label: impl Into<String>, enabled: bool) -> MenuItem {
     let mut props = HashMap::new();
     props.insert("label".to_owned(), ov_str(label));
-    if let Some(icon) = icon_name {
-        props.insert("icon-name".to_owned(), ov_str(icon));
-    }
     props.insert("enabled".to_owned(), ov_bool(enabled));
     (id, props, Vec::new())
 }
@@ -119,8 +113,72 @@ fn item_sep(id: i32) -> MenuItem {
     (id, props, Vec::new())
 }
 
+/// Detects whether the KDE Plasma panel uses a dark background (defaults to `true`).
+fn detect_dark_panel() -> bool {
+    let config_dir = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| PathBuf::from(h).join(".config"))
+        });
+    let Some(cfg) = config_dir else {
+        return true;
+    };
+
+    // Prefer explicit Plasma panel theme (`plasmarc`), then `kdeglobals` ColorScheme.
+    if let Ok(plasmarc) = fs::read_to_string(cfg.join("plasmarc"))
+        && let Some(theme) = ini_value(&plasmarc, "Theme", "name")
+    {
+        let lower = theme.to_ascii_lowercase();
+        if lower.contains("dark") || lower.contains("twilight") || lower.contains("black") {
+            return true;
+        }
+        if lower.contains("light") || lower.contains("white") {
+            return false;
+        }
+    }
+    if let Ok(globals) = fs::read_to_string(cfg.join("kdeglobals"))
+        && let Some(scheme) = ini_value(&globals, "General", "ColorScheme")
+    {
+        let lower = scheme.to_ascii_lowercase();
+        if lower.contains("light") {
+            return false;
+        }
+        if lower.contains("dark") {
+            return true;
+        }
+    }
+    true
+}
+
+fn ini_value<'a>(text: &'a str, target_section: &str, target_key: &str) -> Option<&'a str> {
+    let mut section = "";
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = rest.trim();
+            continue;
+        }
+        if section == target_section
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == target_key
+        {
+            return Some(v.trim());
+        }
+    }
+    None
+}
+
 struct SharedTray {
     polled: PolledState,
+    dark_panel: bool,
+    available_update: Option<UpdateInfo>,
     revision: u32,
     ids: StableIdRegistry,
 }
@@ -129,104 +187,137 @@ impl Default for SharedTray {
     fn default() -> Self {
         Self {
             polled: PolledState::default(),
+            dark_panel: detect_dark_panel(),
+            available_update: None,
             revision: 1,
             ids: StableIdRegistry::default(),
         }
     }
 }
 
-fn build_items(shared: &mut SharedTray) -> Vec<MenuItem> {
-    let polled = &shared.polled;
-    let st_opt = polled.status.as_ref();
-    let ipc_up = st_opt.is_some();
-    let connected = st_opt.is_some_and(|s| s.phase == "running");
-    let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
-
-    let (hdr_icon, sub_icon) = menu_status_icons(st_opt);
-    let mut items = vec![item_label_icon(
-        ID_HEADER,
-        format_header(st_opt),
-        Some(hdr_icon),
-        false,
-    )];
-    if let Some(sub) = format_subtitle(st_opt) {
-        items.push(item_label_icon(ID_SUBTITLE, sub, sub_icon, false));
+fn filter_props(
+    props: HashMap<String, OwnedValue>,
+    filter: &[String],
+) -> HashMap<String, OwnedValue> {
+    if filter.is_empty() {
+        props
+    } else {
+        props
+            .into_iter()
+            .filter(|(k, _)| filter.contains(k))
+            .collect()
     }
-    items.push(item_sep(ID_SEP_1));
-    items.push(item_radio(
+}
+
+fn encode_menu_item((id, props, ch): MenuItem, filter: &[String]) -> OwnedValue {
+    Value::from((id, filter_props(props, filter), ch))
+        .try_into()
+        .expect("menu child")
+}
+
+fn build_profile_items(shared: &mut SharedTray) -> Vec<MenuItem> {
+    let st_opt = shared.polled.status.as_ref();
+    let ipc_up = st_opt.is_some();
+    let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
+    let mut list = vec![item_radio(
         ID_PROFILE_AUTO,
         "Auto",
         ipc_up && !is_manual,
         ipc_up,
-    ));
-
-    for slug in &polled.profiles {
+    )];
+    for slug in &shared.polled.profiles {
         let id = shared.ids.id_for(&format!("profile:{slug}"));
         let checked = is_manual && st_opt.is_some_and(|s| s.active_profile == *slug);
-        items.push(item_radio(id, slug.clone(), checked, ipc_up));
+        list.push(item_radio(id, humanize_profile_name(slug), checked, ipc_up));
+    }
+    list
+}
+
+fn build_items(shared: &mut SharedTray, filter: &[String]) -> Vec<MenuItem> {
+    let st_opt = shared.polled.status.as_ref();
+    let ipc_up = st_opt.is_some();
+    let connected = st_opt.is_some_and(|s| s.phase == "running");
+    let collapse = shared.polled.profiles.len() > INLINE_PROFILE_LIMIT;
+
+    let mut items = vec![
+        item_label(ID_HEADER, format_header(st_opt), false),
+        item_label(ID_SUBTITLE, format_subtitle(st_opt), false),
+        item_sep(ID_SEP_1),
+    ];
+
+    if collapse {
+        let sub_label = format_profile_submenu_label(st_opt);
+        let sub_children: Vec<OwnedValue> = build_profile_items(shared)
+            .into_iter()
+            .map(|child| encode_menu_item(child, filter))
+            .collect();
+        let mut sub_props = HashMap::new();
+        sub_props.insert("label".to_owned(), ov_str(sub_label));
+        sub_props.insert("enabled".to_owned(), ov_bool(ipc_up));
+        sub_props.insert("children-display".to_owned(), ov_str("submenu"));
+        items.push((ID_PROFILE_SUBMENU, sub_props, sub_children));
+    } else {
+        items.extend(build_profile_items(shared));
     }
 
     items.push(item_sep(ID_SEP_2));
-    items.push(item_label_icon(
-        ID_TEST_VIBRATE,
-        "Test Vibration",
-        Some("audio-volume-high"),
-        connected,
-    ));
-    items.push(item_sep(ID_SEP_3));
+    items.push(item_label(ID_TEST_VIBRATE, "Test Vibration", connected));
 
     if ipc_up {
-        items.push(item_label_icon(
-            ID_RESTART,
-            "Restart",
-            Some("view-refresh"),
-            true,
-        ));
-        items.push(item_label_icon(
-            ID_STOP,
-            "Stop",
-            Some("media-playback-stop"),
-            true,
-        ));
+        items.push(item_label(ID_RESTART, "Restart Service", true));
+        items.push(item_label(ID_STOP, "Stop Service", true));
     } else {
-        items.push(item_label_icon(
-            ID_START,
-            "Start",
-            Some("media-playback-start"),
-            true,
-        ));
+        items.push(item_label(ID_START, "Start Service", true));
     }
 
-    items.push(item_sep(ID_SEP_4));
-    items.push(item_label_icon(
+    items.push(item_sep(ID_SEP_3));
+    let upd_ver = shared.available_update.as_ref().map(|u| u.version.as_str());
+    let upd_clickable = upd_ver.is_some();
+    items.push(item_label(
         ID_ABOUT,
-        format_about_label(),
-        Some("help-about"),
-        false,
+        format_footer_label(upd_ver),
+        upd_clickable,
     ));
-    items.push(item_label_icon(
-        ID_QUIT,
-        "Quit",
-        Some("application-exit"),
-        true,
-    ));
+    items.push(item_label(ID_QUIT, "Quit Tray", true));
     items
 }
 
-fn build_root_menu(shared: &mut SharedTray, filter: &[String]) -> MenuItem {
-    let children = build_items(shared)
+fn build_flat_props(shared: &mut SharedTray) -> Vec<(i32, HashMap<String, OwnedValue>)> {
+    let mut out: Vec<(i32, HashMap<String, OwnedValue>)> = build_items(shared, &[])
         .into_iter()
-        .map(|(id, props, ch)| {
-            let p = if filter.is_empty() {
-                props
-            } else {
-                props
-                    .into_iter()
-                    .filter(|(k, _)| filter.contains(k))
-                    .collect()
-            };
-            Value::from((id, p, ch)).try_into().expect("menu child")
-        })
+        .map(|(id, props, _)| (id, props))
+        .collect();
+    if shared.polled.profiles.len() > INLINE_PROFILE_LIMIT {
+        for (id, props, _) in build_profile_items(shared) {
+            out.push((id, props));
+        }
+    }
+    out
+}
+
+fn build_layout_for(shared: &mut SharedTray, parent_id: i32, filter: &[String]) -> MenuItem {
+    if parent_id == ID_PROFILE_SUBMENU && shared.polled.profiles.len() > INLINE_PROFILE_LIMIT {
+        let st_opt = shared.polled.status.as_ref();
+        let ipc_up = st_opt.is_some();
+        let sub_label = format_profile_submenu_label(st_opt);
+        let children: Vec<OwnedValue> = build_profile_items(shared)
+            .into_iter()
+            .map(|c| encode_menu_item(c, filter))
+            .collect();
+        let mut sub_props = HashMap::new();
+        sub_props.insert("label".to_owned(), ov_str(sub_label));
+        sub_props.insert("enabled".to_owned(), ov_bool(ipc_up));
+        sub_props.insert("children-display".to_owned(), ov_str("submenu"));
+        return (
+            ID_PROFILE_SUBMENU,
+            filter_props(sub_props, filter),
+            children,
+        );
+    }
+
+    let children = build_items(shared, filter)
+        .into_iter()
+        .map(|c| encode_menu_item(c, filter))
         .collect();
     let mut root_props = HashMap::new();
     root_props.insert("children-display".to_owned(), ov_str("submenu"));
@@ -238,11 +329,13 @@ enum NotifySlot {
     Conn,
     Battery,
     Health,
+    Update,
 }
 
 struct NotificationManager {
     conn: zbus::Connection,
     slot_ids: HashMap<NotifySlot, u32>,
+    has_polled_once: bool,
     disconnect_since: Option<Instant>,
     degraded_since: Option<Instant>,
     degraded_notified: bool,
@@ -254,6 +347,7 @@ impl NotificationManager {
         Self {
             conn,
             slot_ids: HashMap::new(),
+            has_polled_once: false,
             disconnect_since: None,
             degraded_since: None,
             degraded_notified: false,
@@ -281,7 +375,7 @@ impl NotificationManager {
                 &(
                     "sensed",
                     replaces_id,
-                    "input-gaming",
+                    "input-gamepad-symbolic",
                     summary,
                     body,
                     empty_actions,
@@ -296,6 +390,11 @@ impl NotificationManager {
     }
 
     async fn on_update(&mut self, prev: &PolledState, next: &PolledState) {
+        // Skip initial startup snapshot so launching tray doesn't spam a toast.
+        if !self.has_polled_once {
+            self.has_polled_once = true;
+            return;
+        }
         let old_p = prev.status.as_ref().map(|s| s.phase.as_str());
         let new_p = next.status.as_ref().map(|s| s.phase.as_str());
         let now = Instant::now();
@@ -312,7 +411,7 @@ impl NotificationManager {
                     && now.duration_since(since) >= Duration::from_secs(3)
                 {
                     self.disconnect_since = None;
-                    self.send(NotifySlot::Conn, "sensed", "Controller disconnected")
+                    self.send(NotifySlot::Conn, "No Controller", "Controller disconnected")
                         .await;
                 }
             }
@@ -328,8 +427,8 @@ impl NotificationManager {
                         self.degraded_notified = true;
                         self.send(
                             NotifySlot::Health,
-                            "sensed — Audio Issue",
-                            "Virtual haptics sink is offline; try Restart.",
+                            "Audio unavailable",
+                            "Virtual haptics sink is offline; try Restart Service.",
                         )
                         .await;
                     }
@@ -350,7 +449,6 @@ impl NotificationManager {
                     self.warned_bat_levels.retain(|&th| pct <= th + 5);
                     for th in [10_u8, 20] {
                         if pct <= th && self.warned_bat_levels.insert(th) {
-                            // Suppress redundant higher-threshold alerts if battery jumped straight below 10%.
                             for higher in [10_u8, 20] {
                                 if higher >= th {
                                     self.warned_bat_levels.insert(higher);
@@ -426,23 +524,19 @@ impl TrayItem {
     }
     #[zbus(property)]
     fn icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let v = self
+        let g = self
             .shared
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .polled
-            .visual;
-        render_icon_pixmap_set(v)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        render_icon_pixmap_set(g.polled.visual, g.dark_panel)
     }
     #[zbus(property)]
     fn attention_icon_pixmap(&self) -> Vec<(i32, i32, Vec<u8>)> {
-        let v = self
+        let g = self
             .shared
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .polled
-            .visual;
-        render_icon_pixmap_set(v)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        render_icon_pixmap_set(g.polled.visual, g.dark_panel)
     }
     #[zbus(property)]
     fn tool_tip(&self) -> ToolTipPayload {
@@ -473,6 +567,28 @@ struct TrayMenu {
     quit_tx: tokio::sync::mpsc::Sender<()>,
 }
 
+impl TrayMenu {
+    async fn refresh_menu(&self, timeout_ms: u64) -> bool {
+        let next = poll_state(timeout_ms).await;
+        let (changed, rev) = {
+            let mut g = self
+                .shared
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let ch = g.polled != next;
+            if ch {
+                g.polled = next;
+                g.revision = g.revision.wrapping_add(1);
+            }
+            (ch, g.revision)
+        };
+        if changed && let Ok(em) = SignalEmitter::new(&self.conn, MENU_PATH) {
+            let _ = Self::layout_updated(&em, rev, 0).await;
+        }
+        changed
+    }
+}
+
 #[interface(name = "com.canonical.dbusmenu")]
 #[allow(clippy::unused_self, clippy::needless_pass_by_value)]
 impl TrayMenu {
@@ -495,7 +611,7 @@ impl TrayMenu {
 
     fn get_layout(
         &self,
-        _parent_id: i32,
+        parent_id: i32,
         _recursion_depth: i32,
         property_names: Vec<String>,
     ) -> (u32, MenuItem) {
@@ -504,7 +620,7 @@ impl TrayMenu {
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let rev = g.revision;
-        (rev, build_root_menu(&mut g, &property_names))
+        (rev, build_layout_for(&mut g, parent_id, &property_names))
     }
 
     fn get_group_properties(
@@ -516,20 +632,10 @@ impl TrayMenu {
             .shared
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        build_items(&mut g)
+        build_flat_props(&mut g)
             .into_iter()
-            .filter(|(id, _, _)| ids.is_empty() || ids.contains(id))
-            .map(|(id, props, _)| {
-                let p = if property_names.is_empty() {
-                    props
-                } else {
-                    props
-                        .into_iter()
-                        .filter(|(k, _)| property_names.contains(k))
-                        .collect()
-                };
-                (id, p)
-            })
+            .filter(|(id, _)| ids.is_empty() || ids.contains(id))
+            .map(|(id, props)| (id, filter_props(props, &property_names)))
             .collect()
     }
 
@@ -538,10 +644,10 @@ impl TrayMenu {
             .shared
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        build_items(&mut g)
+        build_flat_props(&mut g)
             .into_iter()
-            .find(|(cid, _, _)| *cid == id)
-            .and_then(|(_, props, _)| props.get(name).cloned())
+            .find(|(cid, _)| *cid == id)
+            .and_then(|(_, props)| props.get(name).cloned())
             .unwrap_or_else(|| ov_str(""))
     }
 
@@ -559,6 +665,7 @@ impl TrayMenu {
         match id {
             ID_PROFILE_AUTO => {
                 let _ = send_ipc("profile.clear").await;
+                let _ = self.refresh_menu(250).await;
             }
             ID_TEST_VIBRATE => {
                 let _ = send_ipc("haptics.test all").await;
@@ -568,12 +675,25 @@ impl TrayMenu {
             }
             ID_RESTART => run_systemctl("restart"),
             ID_STOP => run_systemctl("stop"),
+            ID_ABOUT => {
+                let url = self
+                    .shared
+                    .read()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .available_update
+                    .as_ref()
+                    .map(|u| u.url.clone());
+                if let Some(url) = url {
+                    open_release_page(&url);
+                }
+            }
             ID_QUIT => {
                 let _ = self.quit_tx.send(()).await;
             }
             _ => {
                 if let Some(slug) = dyn_key.as_deref().and_then(|k| k.strip_prefix("profile:")) {
                     let _ = send_ipc(&format!("profile.set {slug}")).await;
+                    let _ = self.refresh_menu(250).await;
                 }
             }
         }
@@ -584,23 +704,7 @@ impl TrayMenu {
     }
 
     async fn about_to_show(&self, _id: i32) -> bool {
-        let next = poll_state(150).await;
-        let (changed, rev) = {
-            let mut g = self
-                .shared
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let ch = g.polled != next;
-            if ch {
-                g.polled = next;
-                g.revision = g.revision.wrapping_add(1);
-            }
-            (ch, g.revision)
-        };
-        if changed && let Ok(em) = SignalEmitter::new(&self.conn, MENU_PATH) {
-            let _ = Self::layout_updated(&em, rev, 0).await;
-        }
-        changed
+        self.refresh_menu(150).await
     }
 
     fn about_to_show_group(&self, _ids: Vec<i32>) -> (Vec<i32>, Vec<i32>) {
@@ -634,20 +738,45 @@ async fn register_with_watcher(conn: &zbus::Connection) -> zbus::Result<()> {
     Ok(())
 }
 
+async fn watcher_owner(conn: &zbus::Connection) -> Option<String> {
+    let proxy = zbus::Proxy::new(
+        conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await
+    .ok()?;
+    let owner: zbus::Result<String> = proxy
+        .call("GetNameOwner", &("org.kde.StatusNotifierWatcher",))
+        .await;
+    owner.ok().filter(|s| !s.is_empty())
+}
+
 async fn poll_and_emit(
     conn: &zbus::Connection,
     shared: &Arc<RwLock<SharedTray>>,
     notifier: &mut NotificationManager,
+    check_theme: bool,
 ) {
     let next = poll_state(500).await;
+    let next_dark = if check_theme {
+        Some(detect_dark_panel())
+    } else {
+        None
+    };
     let (prev, changed_all, changed_icon, changed_attn, rev) = {
         let mut g = shared
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prev = g.polled.clone();
-        let changed_all = g.polled != next;
-        let changed_icon = g.polled.visual != next.visual;
-        let changed_attn = g.polled.visual.needs_attention() != next.visual.needs_attention();
+        let theme_changed = next_dark.is_some_and(|d| d != g.dark_panel);
+        if let Some(d) = next_dark {
+            g.dark_panel = d;
+        }
+        let changed_all = g.polled != next || theme_changed;
+        let changed_icon = g.polled.visual != next.visual || theme_changed;
+        let changed_attn = g.polled.visual.attention_key() != next.visual.attention_key();
         if changed_all {
             g.polled = next.clone();
             g.revision = g.revision.wrapping_add(1);
@@ -660,9 +789,9 @@ async fn poll_and_emit(
         if let Ok(em) = SignalEmitter::new(conn, ITEM_PATH) {
             if changed_icon {
                 let _ = TrayItem::new_icon(&em).await;
-                let _ = TrayItem::new_attention_icon(&em).await;
             }
             if changed_attn {
+                let _ = TrayItem::new_attention_icon(&em).await;
                 let st = if next.visual.needs_attention() {
                     "NeedsAttention"
                 } else {
@@ -678,6 +807,24 @@ async fn poll_and_emit(
     }
 }
 
+fn spawn_update_checker() -> tokio::sync::mpsc::Receiver<UpdateInfo> {
+    let (update_tx, update_rx) = tokio::sync::mpsc::channel::<UpdateInfo>(2);
+    let _ = std::thread::Builder::new()
+        .name("sensed-tray-update".to_owned())
+        .spawn(move || {
+            std::thread::sleep(INITIAL_CHECK_DELAY);
+            loop {
+                if let Some(info) = check_latest_release()
+                    && update_tx.blocking_send(info).is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(CHECK_INTERVAL);
+            }
+        });
+    update_rx
+}
+
 pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -686,23 +833,16 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let initial = poll_state(500).await;
-    let shared = Arc::new(RwLock::new(SharedTray {
-        polled: initial,
-        revision: 1,
-        ids: StableIdRegistry::default(),
-    }));
+    let shared = Arc::new(RwLock::new(SharedTray::default()));
     let (quit_tx, mut quit_rx) = tokio::sync::mpsc::channel::<()>(1);
-
-    let conn = Builder::session()?.build().await?;
-    let mut notifier = NotificationManager::new(conn.clone());
-    conn.object_server()
-        .at(
+    let conn = Builder::session()?
+        .serve_at(
             ITEM_PATH,
             TrayItem {
                 shared: Arc::clone(&shared),
             },
-        )
+        )?
+        .build()
         .await?;
     conn.object_server()
         .at(
@@ -715,27 +855,76 @@ pub async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .await?;
 
+    let mut last_watcher: Option<String> = None;
     for attempt in 0..10 {
         match register_with_watcher(&conn).await {
-            Ok(()) => break,
+            Ok(()) => {
+                last_watcher = watcher_owner(&conn).await;
+                break;
+            }
             Err(_) if attempt < 9 => {
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
             Err(e) => {
-                tracing::warn!(error = %e, "StatusNotifierWatcher unavailable; continuing");
+                tracing::warn!(error = %e, "StatusNotifierWatcher unavailable; will retry");
             }
         }
     }
 
-    let mut ticker = tokio::time::interval(Duration::from_secs(2));
+    let mut update_rx = spawn_update_checker();
+
+    let mut notifier = NotificationManager::new(conn.clone());
+    let mut notified_update: Option<String> = None;
+    let ticker = tokio::sync::Mutex::new(tokio::time::interval(Duration::from_secs(2)));
+    let mut tick_count: u64 = 0;
     loop {
+        let mut t = ticker.lock().await;
         tokio::select! {
             _ = quit_rx.recv() => {
                 tracing::info!("sensed-tray exiting");
                 break;
             }
-            _ = ticker.tick() => {
-                poll_and_emit(&conn, &shared, &mut notifier).await;
+            Some(upd) = update_rx.recv() => {
+                drop(t);
+                let is_new = notified_update.as_deref() != Some(upd.version.as_str());
+                let rev = {
+                    let mut g = shared
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    g.available_update = Some(upd.clone());
+                    g.revision = g.revision.wrapping_add(1);
+                    g.revision
+                };
+                if let Ok(em) = SignalEmitter::new(&conn, MENU_PATH) {
+                    let _ = TrayMenu::layout_updated(&em, rev, 0).await;
+                }
+                if is_new {
+                    notified_update = Some(upd.version.clone());
+                    notifier
+                        .send(
+                            NotifySlot::Update,
+                            &format!("Update available ({})", upd.version),
+                            &format!("sensed {} is available on GitHub.", upd.version),
+                        )
+                        .await;
+                }
+            }
+            _ = t.tick() => {
+                drop(t);
+                tick_count = tick_count.wrapping_add(1);
+                // Re-register automatically if plasmashell restarts and changes watcher owner.
+                if tick_count.is_multiple_of(3) {
+                    let cur = watcher_owner(&conn).await;
+                    if cur.is_some() && cur != last_watcher {
+                        if register_with_watcher(&conn).await.is_ok() {
+                            last_watcher = cur;
+                        }
+                    } else if cur.is_none() {
+                        last_watcher = None;
+                    }
+                }
+                let check_theme = tick_count.is_multiple_of(10);
+                poll_and_emit(&conn, &shared, &mut notifier, check_theme).await;
             }
         }
     }
@@ -755,7 +944,7 @@ mod tests {
     }
 
     #[test]
-    fn menu_stays_minimal_and_flat() {
+    fn menu_stays_minimal_flat_and_icon_free() {
         let mut shared = SharedTray {
             polled: PolledState {
                 profiles: vec!["default".to_owned(), "action-shooter".to_owned()],
@@ -763,12 +952,35 @@ mod tests {
             },
             ..SharedTray::default()
         };
-        let items = build_items(&mut shared);
-        assert!(
-            items
-                .iter()
-                .all(|(_, props, ch)| { ch.is_empty() && !props.contains_key("children-display") })
-        );
+        let items = build_items(&mut shared, &[]);
+        assert!(items.iter().all(|(_, props, ch)| {
+            ch.is_empty()
+                && !props.contains_key("children-display")
+                && !props.contains_key("icon-name")
+        }));
         assert!(items.len() <= 14);
+    }
+
+    #[test]
+    fn menu_collapses_profiles_into_submenu_above_limit() {
+        let many: Vec<String> = (0..12).map(|i| format!("game-{i:02}")).collect();
+        let mut shared = SharedTray {
+            polled: PolledState {
+                profiles: many,
+                ..PolledState::default()
+            },
+            ..SharedTray::default()
+        };
+        let items = build_items(&mut shared, &[]);
+        // Root menu stays compact even with 12+ profiles.
+        assert!(items.len() <= 11, "root menu too tall: {}", items.len());
+        let sub = items
+            .iter()
+            .find(|(id, _, _)| *id == ID_PROFILE_SUBMENU)
+            .expect("collapsed Profile submenu");
+        // Auto + 12 profiles inside submenu.
+        assert_eq!(sub.2.len(), 13);
+        let (_, _, nested) = build_layout_for(&mut shared, ID_PROFILE_SUBMENU, &[]);
+        assert_eq!(nested.len(), 13);
     }
 }

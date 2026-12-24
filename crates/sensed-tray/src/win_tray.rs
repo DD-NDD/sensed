@@ -1,14 +1,22 @@
-//! Minimal Win32 notification-area tray indicator for `sensed` on Windows.
+//! Apple/SF-Symbols-inspired Win32 notification-area tray indicator for `sensed`.
 //!
-//! Reuses the shared procedural SDF icon renderer ([`crate::icon`]) and talks
-//! to `sensed.exe` over Named Pipe IPC (`\\.\pipe\sensed`).
+//! Features:
+//! - Per-monitor DPI v2 awareness and exact `SM_CXSMICON` rendering (16/20/24/32px)
+//! - Top-down 32-bpp `CreateDIBSection` (`BITMAPV5HEADER`) with padded 1-bpp AND mask
+//! - Native Windows 11 dark-mode context menu (`uxtheme.dll` ordinals 135/136)
+//! - Taskbar theme adaptation via `SystemUsesLightTheme`
+//! - Native `CheckMenuRadioItem(MF_BYPOSITION)` radio bullets and non-blocking restart.
 
 #![allow(unsafe_code)]
 
-use crate::icon::{IconVisualState, render_icon_size};
+use crate::icon::{IconVisualState, render_icon_size_themed};
 use crate::ipc::{
-    DaemonStatus, PolledState, derive_icon_state, format_about_label, format_subtitle,
-    format_symbol_header, format_tooltip,
+    DaemonStatus, INLINE_PROFILE_LIMIT, PolledState, derive_icon_state, format_footer_label,
+    format_header, format_profile_submenu_label, format_subtitle, format_tooltip,
+    humanize_profile_name,
+};
+use crate::update::{
+    CHECK_INTERVAL, INITIAL_CHECK_DELAY, UpdateInfo, check_latest_release, open_release_page,
 };
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -16,24 +24,33 @@ use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ALREADY_EXISTS, GENERIC_READ, GENERIC_WRITE, GetLastError, HWND,
-    INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WPARAM,
+    CloseHandle, ERROR_ALREADY_EXISTS, FreeLibrary, GENERIC_READ, GENERIC_WRITE, GetLastError,
+    HWND, INVALID_HANDLE_VALUE, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows_sys::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
+use windows_sys::Win32::Graphics::Gdi::{
+    BI_BITFIELDS, BITMAPINFO, BITMAPV5HEADER, CreateBitmap, CreateDIBSection, DIB_RGB_COLORS,
+    DeleteObject,
+};
 use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING, ReadFile, WriteFile};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, GetSystemMetricsForDpi,
+    SetProcessDpiAwarenessContext,
+};
 use windows_sys::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON, ICONINFO,
-    KillTimer, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, SetTimer, TPM_NONOTIFY,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DESTROY,
-    WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WM_TIMER, WNDCLASSEXW,
+    AppendMenuW, CheckMenuRadioItem, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
+    DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetMessageW, HICON, ICONINFO, KillTimer, MF_BYPOSITION, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MSG, PostMessageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, SetTimer, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, TranslateMessage, WM_APP, WM_DESTROY, WM_DPICHANGED, WM_LBUTTONUP, WM_NULL,
+    WM_RBUTTONUP, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
 };
 
 const PIPE_NAME: &str = r"\\.\pipe\sensed";
@@ -56,6 +73,10 @@ const ID_PROFILE_BASE: usize = 1000;
 struct TrayApp {
     polled: PolledState,
     hicon: HICON,
+    icon_size: i32,
+    dark_panel: bool,
+    available_update: Option<UpdateInfo>,
+    update_rx: Option<std::sync::mpsc::Receiver<UpdateInfo>>,
     last_visual: Option<IconVisualState>,
     taskbar_created_msg: u32,
 }
@@ -64,6 +85,10 @@ thread_local! {
     static APP: RefCell<TrayApp> = RefCell::new(TrayApp {
         polled: PolledState::default(),
         hicon: null_mut(),
+        icon_size: 16,
+        dark_panel: true,
+        available_update: None,
+        update_rx: None,
         last_visual: None,
         taskbar_created_msg: 0,
     });
@@ -73,6 +98,53 @@ fn to_wide(s: &str) -> Vec<u16> {
     let mut v: Vec<u16> = s.encode_utf16().collect();
     v.push(0);
     v
+}
+
+/// Reads Windows 11 taskbar theme (`SystemUsesLightTheme`: `0` dark, `1` light).
+fn detect_dark_taskbar() -> bool {
+    let subkey = to_wide(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let value = to_wide("SystemUsesLightTheme");
+    let mut data: u32 = 0;
+    let mut size: u32 = u32::try_from(std::mem::size_of::<u32>()).unwrap_or(4);
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            subkey.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_DWORD,
+            null_mut(),
+            (&raw mut data).cast::<c_void>(),
+            &raw mut size,
+        )
+    };
+    if rc == 0 { data == 0 } else { true }
+}
+
+fn current_tray_icon_size() -> i32 {
+    let dpi = unsafe { GetDpiForSystem() }.max(96);
+    let sm = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) };
+    sm.clamp(16, 64)
+}
+
+/// Enables native Windows 10/11 dark-mode context menus via `uxtheme.dll` ordinals 135/136.
+fn enable_dark_mode_menus(flush_only: bool) {
+    let lib_name = to_wide("uxtheme.dll");
+    let hmod = unsafe { LoadLibraryW(lib_name.as_ptr()) };
+    if hmod.is_null() {
+        return;
+    }
+    unsafe {
+        if !flush_only && let Some(sym) = GetProcAddress(hmod, 135_usize as *const u8) {
+            let set_mode: unsafe extern "system" fn(i32) -> i32 = std::mem::transmute(sym);
+            // 1 = AllowDark
+            let _ = set_mode(1);
+        }
+        if let Some(sym) = GetProcAddress(hmod, 136_usize as *const u8) {
+            let flush: unsafe extern "system" fn() = std::mem::transmute(sym);
+            flush();
+        }
+        let _ = FreeLibrary(hmod);
+    }
 }
 
 fn send_pipe(cmd: &str) -> Option<String> {
@@ -146,25 +218,56 @@ fn poll_state_sync() -> PolledState {
     }
 }
 
-fn build_hicon(visual: IconVisualState) -> HICON {
-    let size = 32_i32;
-    let argb = render_icon_size(visual, size);
-    let mut bgra = vec![0_u8; argb.len()];
-    for (src, dst) in argb
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(bgra.as_chunks_mut::<4>().0.iter_mut())
-    {
-        // [A, R, G, B] -> [B, G, R, A]
-        dst[0] = src[3];
-        dst[1] = src[2];
-        dst[2] = src[1];
-        dst[3] = src[0];
+fn build_hicon(visual: IconVisualState, size: i32, dark_panel: bool) -> HICON {
+    let sz = size.clamp(16, 64);
+    let argb = render_icon_size_themed(visual, sz, dark_panel);
+
+    let mut hdr: BITMAPV5HEADER = unsafe { std::mem::zeroed() };
+    hdr.bV5Size = u32::try_from(std::mem::size_of::<BITMAPV5HEADER>()).unwrap_or(0);
+    hdr.bV5Width = sz;
+    // Negative height = top-down DIB matching row order of `argb`.
+    hdr.bV5Height = -sz;
+    hdr.bV5Planes = 1;
+    hdr.bV5BitCount = 32;
+    hdr.bV5Compression = BI_BITFIELDS;
+    hdr.bV5RedMask = 0x00FF_0000;
+    hdr.bV5GreenMask = 0x0000_FF00;
+    hdr.bV5BlueMask = 0x0000_00FF;
+    hdr.bV5AlphaMask = 0xFF00_0000;
+
+    let mut bits: *mut c_void = null_mut();
+    let color_bmp = unsafe {
+        CreateDIBSection(
+            null_mut(),
+            (&raw const hdr).cast::<BITMAPINFO>(),
+            DIB_RGB_COLORS,
+            &raw mut bits,
+            null_mut(),
+            0,
+        )
+    };
+    if !color_bmp.is_null() && !bits.is_null() {
+        let len = argb.len();
+        let dst = unsafe { std::slice::from_raw_parts_mut(bits.cast::<u8>(), len) };
+        for (src_px, dst_px) in argb
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
+            // Straight [A, R, G, B] -> straight [B, G, R, A] for CreateIconIndirect.
+            dst_px[0] = src_px[3];
+            dst_px[1] = src_px[2];
+            dst_px[2] = src_px[1];
+            dst_px[3] = src_px[0];
+        }
     }
-    let mask_bytes = [0_u8; 128];
-    let color_bmp = unsafe { CreateBitmap(size, size, 1, 32, bgra.as_ptr().cast::<c_void>()) };
-    let mask_bmp = unsafe { CreateBitmap(size, size, 1, 1, mask_bytes.as_ptr().cast::<c_void>()) };
+
+    // Properly word-aligned 1-bpp AND mask buffer for any icon size.
+    let sz_usize = usize::try_from(sz).unwrap_or(32);
+    let row_bytes = sz_usize.div_ceil(16) * 2;
+    let mask_bytes = vec![0_u8; row_bytes * sz_usize];
+    let mask_bmp = unsafe { CreateBitmap(sz, sz, 1, 1, mask_bytes.as_ptr().cast::<c_void>()) };
     let info = ICONINFO {
         fIcon: 1,
         xHotspot: 0,
@@ -191,21 +294,30 @@ fn copy_tip(dst: &mut [u16; 128], text: &str) {
     }
 }
 
-fn refresh_tray(hwnd: HWND, add: bool) {
+fn refresh_tray(hwnd: HWND, add: bool, force_icon: bool) {
     let polled = poll_state_sync();
     let (title, body) = format_tooltip(&polled);
     let tip = format!("{title}\n{body}");
+    let dark_panel = detect_dark_taskbar();
+    let icon_size = current_tray_icon_size();
 
     APP.with(|cell| {
         let mut app = cell.borrow_mut();
-        if app.last_visual != Some(polled.visual) || app.hicon.is_null() {
-            let new_icon = build_hicon(polled.visual);
+        let need_icon = force_icon
+            || app.hicon.is_null()
+            || app.last_visual != Some(polled.visual)
+            || app.dark_panel != dark_panel
+            || app.icon_size != icon_size;
+        if need_icon {
+            let new_icon = build_hicon(polled.visual, icon_size, dark_panel);
             if !app.hicon.is_null() {
                 unsafe {
                     let _ = DestroyIcon(app.hicon);
                 }
             }
             app.hicon = new_icon;
+            app.icon_size = icon_size;
+            app.dark_panel = dark_panel;
             app.last_visual = Some(polled.visual);
         }
         let mut nid: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
@@ -236,82 +348,135 @@ fn spawn_daemon() {
         .spawn();
 }
 
-fn restart_daemon() {
-    let _ = send_pipe("daemon.stop");
-    for _ in 0..30 {
-        if send_pipe("status.get").is_none() {
-            break;
+fn restart_daemon_async() {
+    std::thread::spawn(|| {
+        let _ = send_pipe("daemon.stop");
+        for _ in 0..30 {
+            if send_pipe("status.get").is_none() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    spawn_daemon();
+        spawn_daemon();
+    });
 }
 
-fn append_header_rows(menu: *mut c_void, st_opt: Option<&DaemonStatus>) {
-    let hdr = to_wide(&format_symbol_header(st_opt));
+fn append_profile_radios(target: *mut c_void, first_pos: u32, snapshot: &PolledState) {
+    let st_opt = snapshot.status.as_ref();
+    let ipc_up = st_opt.is_some();
+    let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
+    let gray_if_down = if ipc_up { 0 } else { MF_GRAYED };
+    let auto_lbl = to_wide("Auto");
+    let mut checked_pos = first_pos;
     unsafe {
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_HEADER, hdr.as_ptr());
-        if let Some(sub) = format_subtitle(st_opt) {
-            let sub_w = to_wide(&sub);
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_SUBTITLE, sub_w.as_ptr());
+        let _ = AppendMenuW(
+            target,
+            MF_STRING | gray_if_down,
+            ID_PROFILE_AUTO,
+            auto_lbl.as_ptr(),
+        );
+        for (idx, slug) in snapshot.profiles.iter().enumerate() {
+            let lbl = to_wide(&humanize_profile_name(slug));
+            let pos = first_pos + u32::try_from(idx + 1).unwrap_or(0);
+            if is_manual && st_opt.is_some_and(|s| s.active_profile == *slug) {
+                checked_pos = pos;
+            }
+            let _ = AppendMenuW(
+                target,
+                MF_STRING | gray_if_down,
+                ID_PROFILE_BASE + idx,
+                lbl.as_ptr(),
+            );
         }
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        if ipc_up {
+            let last_pos = first_pos + u32::try_from(snapshot.profiles.len()).unwrap_or(0);
+            let _ = CheckMenuRadioItem(target, first_pos, last_pos, checked_pos, MF_BYPOSITION);
+        }
     }
 }
 
-fn show_context_menu(hwnd: HWND) {
-    let snapshot = APP.with(|cell| cell.borrow().polled.clone());
+fn poll_pending_update() {
+    APP.with(|cell| {
+        let mut app = cell.borrow_mut();
+        if let Some(ref rx) = app.update_rx {
+            while let Ok(upd) = rx.try_recv() {
+                app.available_update = Some(upd);
+            }
+        }
+    });
+}
+
+fn populate_menu(menu: *mut c_void, snapshot: &PolledState, available_update: Option<&UpdateInfo>) {
     let st_opt = snapshot.status.as_ref();
     let ipc_up = st_opt.is_some();
     let connected = st_opt.is_some_and(|s| s.phase == "running");
-    let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
+    let gray_if_down = if ipc_up { 0 } else { MF_GRAYED };
 
-    let menu = unsafe { CreatePopupMenu() };
-    if menu.is_null() {
-        return;
-    }
+    let hdr = to_wide(&format_header(st_opt));
+    let sub = to_wide(&format_subtitle(st_opt));
+    let test_lbl = to_wide("Test Vibration");
+    let upd_ver = available_update.map(|u| u.version.as_str());
+    let about_lbl = to_wide(&format_footer_label(upd_ver));
+    let about_flags = MF_STRING | if upd_ver.is_some() { 0 } else { MF_GRAYED };
+    let quit_lbl = to_wide("Quit Tray");
 
-    append_header_rows(menu, st_opt);
     unsafe {
-        let auto_lbl = to_wide("Auto");
-        let auto_flags = MF_STRING
-            | if ipc_up && !is_manual { MF_CHECKED } else { 0 }
-            | if ipc_up { 0 } else { MF_GRAYED };
-        let _ = AppendMenuW(menu, auto_flags, ID_PROFILE_AUTO, auto_lbl.as_ptr());
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_HEADER, hdr.as_ptr());
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_SUBTITLE, sub.as_ptr());
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
 
-        for (idx, slug) in snapshot.profiles.iter().enumerate() {
-            let lbl = to_wide(slug);
-            let checked = is_manual && st_opt.is_some_and(|s| s.active_profile == *slug);
-            let flags = MF_STRING
-                | if checked { MF_CHECKED } else { 0 }
-                | if ipc_up { 0 } else { MF_GRAYED };
-            let _ = AppendMenuW(menu, flags, ID_PROFILE_BASE + idx, lbl.as_ptr());
+        if snapshot.profiles.len() > INLINE_PROFILE_LIMIT {
+            let sub_menu = CreatePopupMenu();
+            if !sub_menu.is_null() {
+                append_profile_radios(sub_menu, 0, snapshot);
+                let sub_lbl = to_wide(&format_profile_submenu_label(st_opt));
+                let _ = AppendMenuW(
+                    menu,
+                    MF_POPUP | gray_if_down,
+                    sub_menu as usize,
+                    sub_lbl.as_ptr(),
+                );
+            }
+        } else {
+            append_profile_radios(menu, 3, snapshot);
         }
 
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let test_lbl = to_wide("Test Vibration");
         let _ = AppendMenuW(
             menu,
             MF_STRING | if connected { 0 } else { MF_GRAYED },
             ID_TEST_VIBRATE,
             test_lbl.as_ptr(),
         );
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
         if ipc_up {
-            let r_lbl = to_wide("Restart");
-            let s_lbl = to_wide("Stop");
+            let r_lbl = to_wide("Restart Service");
+            let s_lbl = to_wide("Stop Service");
             let _ = AppendMenuW(menu, MF_STRING, ID_RESTART, r_lbl.as_ptr());
             let _ = AppendMenuW(menu, MF_STRING, ID_STOP, s_lbl.as_ptr());
         } else {
-            let st_lbl = to_wide("Start");
+            let st_lbl = to_wide("Start Service");
             let _ = AppendMenuW(menu, MF_STRING, ID_START, st_lbl.as_ptr());
         }
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        let a_lbl = to_wide(&format_about_label());
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_ABOUT, a_lbl.as_ptr());
-        let q_lbl = to_wide("Quit");
-        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, q_lbl.as_ptr());
+        let _ = AppendMenuW(menu, about_flags, ID_ABOUT, about_lbl.as_ptr());
+        let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, quit_lbl.as_ptr());
     }
+}
+
+fn show_context_menu(hwnd: HWND) {
+    // Refresh live state immediately before opening (matches Linux about_to_show).
+    poll_pending_update();
+    refresh_tray(hwnd, false, false);
+    let (snapshot, avail_upd) = APP.with(|cell| {
+        let app = cell.borrow();
+        (app.polled.clone(), app.available_update.clone())
+    });
+    let menu = unsafe { CreatePopupMenu() };
+    if menu.is_null() {
+        return;
+    }
+    populate_menu(menu, &snapshot, avail_upd.as_ref());
 
     let mut pt = POINT { x: 0, y: 0 };
     unsafe {
@@ -347,7 +512,12 @@ fn show_context_menu(hwnd: HWND) {
         ID_STOP => {
             let _ = send_pipe("daemon.stop");
         }
-        ID_RESTART => restart_daemon(),
+        ID_RESTART => restart_daemon_async(),
+        ID_ABOUT => {
+            if let Some(upd) = avail_upd {
+                open_release_page(&upd.url);
+            }
+        }
         ID_QUIT => unsafe {
             let _ = DestroyWindow(hwnd);
         },
@@ -358,7 +528,7 @@ fn show_context_menu(hwnd: HWND) {
         }
         _ => {}
     }
-    refresh_tray(hwnd, false);
+    refresh_tray(hwnd, false, false);
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -369,7 +539,23 @@ unsafe extern "system" fn wnd_proc(
 ) -> LRESULT {
     let taskbar_msg = APP.with(|cell| cell.borrow().taskbar_created_msg);
     if taskbar_msg != 0 && msg == taskbar_msg {
-        refresh_tray(hwnd, true);
+        let (upd_tx, upd_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+        APP.with(|cell| cell.borrow_mut().update_rx = Some(upd_rx));
+        let _ = std::thread::Builder::new()
+            .name("sensed-tray-update".to_owned())
+            .spawn(move || {
+                std::thread::sleep(INITIAL_CHECK_DELAY);
+                loop {
+                    if let Some(info) = check_latest_release()
+                        && upd_tx.send(info).is_err()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(CHECK_INTERVAL);
+                }
+            });
+
+        refresh_tray(hwnd, true, true);
         return 0;
     }
     match msg {
@@ -380,8 +566,18 @@ unsafe extern "system" fn wnd_proc(
             }
             0
         }
+        WM_SETTINGCHANGE => {
+            enable_dark_mode_menus(true);
+            refresh_tray(hwnd, false, true);
+            0
+        }
+        WM_DPICHANGED => {
+            refresh_tray(hwnd, false, true);
+            0
+        }
         WM_TIMER => {
-            refresh_tray(hwnd, false);
+            poll_pending_update();
+            refresh_tray(hwnd, false, false);
             0
         }
         WM_DESTROY => {
@@ -408,6 +604,9 @@ unsafe extern "system" fn wnd_proc(
 }
 
 pub fn main() -> Result<(), Box<dyn std::error::Error>> {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     let mutex_name = to_wide(r"Local\sensed-tray-singleton");
     let mutex = unsafe { CreateMutexW(null(), 0, mutex_name.as_ptr()) };
     if !mutex.is_null() && unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
@@ -416,6 +615,8 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         return Ok(());
     }
+
+    enable_dark_mode_menus(false);
 
     let taskbar_name = to_wide("TaskbarCreated");
     let taskbar_msg = unsafe { RegisterWindowMessageW(taskbar_name.as_ptr()) };
@@ -461,7 +662,23 @@ pub fn main() -> Result<(), Box<dyn std::error::Error>> {
         spawn_daemon();
     }
 
-    refresh_tray(hwnd, true);
+    let (upd_tx, upd_rx) = std::sync::mpsc::channel::<UpdateInfo>();
+    APP.with(|cell| cell.borrow_mut().update_rx = Some(upd_rx));
+    let _ = std::thread::Builder::new()
+        .name("sensed-tray-update".to_owned())
+        .spawn(move || {
+            std::thread::sleep(INITIAL_CHECK_DELAY);
+            loop {
+                if let Some(info) = check_latest_release()
+                    && upd_tx.send(info).is_err()
+                {
+                    break;
+                }
+                std::thread::sleep(CHECK_INTERVAL);
+            }
+        });
+
+    refresh_tray(hwnd, true, true);
     unsafe {
         let _ = SetTimer(hwnd, TIMER_POLL_ID, 2000, None);
     }

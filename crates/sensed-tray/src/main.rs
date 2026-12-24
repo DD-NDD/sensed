@@ -7,6 +7,7 @@ mod icon;
 mod ipc;
 #[cfg(unix)]
 mod unix_tray;
+mod update;
 #[cfg(windows)]
 mod win_tray;
 

@@ -1,6 +1,6 @@
-//! Minimal async IPC client and icon/tooltip helpers for `sensed-tray`.
+//! Minimal IPC client and unified Apple-style status/menu formatting for `sensed-tray`.
 
-use crate::icon::{IconVisualState, PrimaryState, ProfileBadge};
+use crate::icon::{IconVisualState, PrimaryState};
 use serde::Deserialize;
 #[cfg(unix)]
 use std::io;
@@ -14,6 +14,25 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(unix)]
 use tokio::net::UnixStream;
+
+/// Maximum number of profiles shown inline before collapsing into a submenu.
+pub const INLINE_PROFILE_LIMIT: usize = 6;
+
+/// Build-time crate version shown in the menu footer.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Compact label for the collapsed Profile submenu (`"Profile"` or `"Profile (Action Shooter)"`).
+#[must_use]
+pub fn format_profile_submenu_label(status: Option<&DaemonStatus>) -> String {
+    if let Some(st) = status
+        && !st.active_profile.is_empty()
+        && st.active_profile != "default"
+    {
+        format!("Profile ({})", humanize_profile_name(&st.active_profile))
+    } else {
+        "Profile".to_owned()
+    }
+}
 
 /// Minimal unsupported gamepad entry from `StatusSnapshot`.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
@@ -123,24 +142,24 @@ pub fn derive_icon_state(status: Option<&DaemonStatus>) -> IconVisualState {
     let Some(st) = status else {
         return IconVisualState::default();
     };
-    let profile_badge = match st.profile_source.as_str() {
-        "manual" => ProfileBadge::Manual,
-        "auto" | "wrapper_pin" => ProfileBadge::AutoGame,
-        _ => ProfileBadge::None,
-    };
     let primary = if st.phase == "running" {
         if !st.audio_sink_ready || !st.audio_capture_alive {
             PrimaryState::Degraded
-        } else if st
-            .battery_percent
-            .is_some_and(|p| p <= 15 && st.charging_state.as_deref() != Some("charging"))
-            && st.charging_state.as_deref() != Some("full")
-        {
-            PrimaryState::LowBattery
-        } else if st.charging_state.as_deref() == Some("charging") {
-            PrimaryState::Charging { full: false }
         } else if st.charging_state.as_deref() == Some("full") {
-            PrimaryState::Charging { full: true }
+            PrimaryState::Charging {
+                battery_pct: st.battery_percent,
+                full: true,
+            }
+        } else if st.charging_state.as_deref() == Some("charging") {
+            PrimaryState::Charging {
+                battery_pct: st.battery_percent,
+                full: false,
+            }
+        } else if let Some(p) = st.battery_percent.filter(|&p| p <= 20) {
+            PrimaryState::LowBattery {
+                battery_pct: p,
+                critical: p <= 10,
+            }
         } else if st.connection == "wired" {
             PrimaryState::RunningWired
         } else {
@@ -154,11 +173,7 @@ pub fn derive_icon_state(status: Option<&DaemonStatus>) -> IconVisualState {
         PrimaryState::Waiting
     };
 
-    IconVisualState {
-        primary,
-        profile_badge,
-        rgb_issue: false,
-    }
+    IconVisualState { primary }
 }
 
 /// Polls daemon state in a single round-trip (`status.get --with-profiles`).
@@ -191,8 +206,7 @@ pub async fn poll_state(timeout_ms: u64) -> PolledState {
     }
 }
 
-/// Strips parenthesized firmware/feature metadata and redundant vendor prefix
-/// for clean Apple-style display (`"Flydigi APEX 6 Pro (k6)"` -> `"APEX 6 Pro"`).
+/// Strips parenthesized metadata and redundant vendor prefix (`"Flydigi APEX 6 Pro (k6)"` -> `"APEX 6 Pro"`).
 #[must_use]
 pub fn short_model_name(model: &str) -> &str {
     let trimmed = model.trim();
@@ -205,29 +219,44 @@ pub fn short_model_name(model: &str) -> &str {
     no_meta.strip_prefix("Flydigi ").unwrap_or(no_meta).trim()
 }
 
-/// Build-time crate version displayed in tray tooltips and menu headers.
-pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Compact Apple-style about label (`sensed 0.2.2`).
+/// Converts profile slugs into calm Title Case (`"action-shooter"` -> `"Action Shooter"`).
 #[must_use]
-pub fn format_about_label() -> String {
-    format!("sensed {APP_VERSION}")
-}
-
-/// Compact battery text (`80%`, `80% ⚡`, `Full`, or `12% · Low`).
-#[must_use]
-pub fn format_battery_status(percent: Option<u8>, charging_state: Option<&str>) -> String {
-    match (percent, charging_state) {
-        (_, Some("full")) => "Full".to_owned(),
-        (Some(p), Some("charging")) => format!("{p}% ⚡"),
-        (Some(p), _) if p <= 15 => format!("{p}% · Low"),
-        (Some(p), _) => format!("{p}%"),
-        (None, Some("charging")) => "Charging ⚡".to_owned(),
-        (None, _) => String::new(),
+pub fn humanize_profile_name(slug: &str) -> String {
+    let mut parts = Vec::new();
+    for word in slug.split(['-', '_']).filter(|w| !w.is_empty()) {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            let mut out = String::new();
+            for up in first.to_uppercase() {
+                out.push(up);
+            }
+            out.push_str(chars.as_str());
+            parts.push(out);
+        }
+    }
+    if parts.is_empty() {
+        slug.to_owned()
+    } else {
+        parts.join(" ")
     }
 }
 
-/// Formats the primary status title (clean, calm, Apple-like).
+/// Compact quiet version footer label (`sensed 0.2.2`), or clickable update notice when newer exists.
+#[must_use]
+pub fn format_footer_label(update_version: Option<&str>) -> String {
+    update_version.map_or_else(
+        || format!("sensed {APP_VERSION}"),
+        |ver| format!("Update Available · {ver}"),
+    )
+}
+
+#[cfg(test)]
+#[must_use]
+pub fn format_about_label() -> String {
+    format_footer_label(None)
+}
+
+/// Formats the primary menu header (clean, calm, no icons or emojis).
 #[must_use]
 pub fn format_header(status: Option<&DaemonStatus>) -> String {
     match status {
@@ -238,120 +267,58 @@ pub fn format_header(status: Option<&DaemonStatus>) -> String {
     }
 }
 
-/// Formats an optional concise subtitle line (connection + battery, or alert detail).
+/// Formats the secondary status line (always present for stable menu height).
 #[must_use]
-pub fn format_subtitle(status: Option<&DaemonStatus>) -> Option<String> {
-    let st = status?;
+pub fn format_subtitle(status: Option<&DaemonStatus>) -> String {
+    let Some(st) = status else {
+        return "Service stopped".to_owned();
+    };
     if st.phase == "running" {
         if !st.audio_sink_ready || !st.audio_capture_alive {
-            return Some("⚠ Audio unavailable".to_owned());
+            return "Audio unavailable".to_owned();
         }
         let conn = if st.connection == "wired" {
             "Wired"
         } else {
             "Wireless"
         };
-        let bat = format_battery_status(st.battery_percent, st.charging_state.as_deref());
-        if bat.is_empty() {
-            Some(conn.to_owned())
-        } else {
-            Some(format!("{conn}  ·  {bat}"))
-        }
+        return match (st.charging_state.as_deref(), st.battery_percent) {
+            (Some("full"), _) => format!("{conn} · Full"),
+            (Some("charging"), Some(p)) => format!("{conn} · Charging · {p}%"),
+            (Some("charging"), None) => format!("{conn} · Charging"),
+            (_, Some(p)) if p <= 20 => format!("{conn} · {p}% · Low"),
+            (_, Some(p)) => format!("{conn} · {p}%"),
+            (_, None) => conn.to_owned(),
+        };
+    }
+    if let Some(u) = st.unsupported_devices.first() {
+        format!("{} ({}:{})", u.name, u.vid, u.pid)
     } else {
-        st.unsupported_devices
-            .first()
-            .map(|u| format!("{} ({}:{})", u.name, u.vid, u.pid))
+        "Waiting for connection".to_owned()
     }
 }
 
-/// Formats the concise menu header with a subtle leading state symbol (for platforms without row icons).
-#[cfg(windows)]
-#[must_use]
-pub fn format_symbol_header(status: Option<&DaemonStatus>) -> String {
-    let glyph = match status {
-        Some(st) if st.phase == "running" && (!st.audio_sink_ready || !st.audio_capture_alive) => {
-            "⚠"
-        }
-        Some(st) if st.phase == "running" => "●",
-        Some(st) if !st.unsupported_devices.is_empty() => "⚠",
-        _ => "○",
-    };
-    format!("{glyph}  {}", format_header(status))
-}
-
-/// Returns freedesktop icon names `(header_icon, subtitle_icon)` for KDE/Linux menus.
-#[cfg(unix)]
-#[must_use]
-pub fn menu_status_icons(status: Option<&DaemonStatus>) -> (&'static str, Option<&'static str>) {
-    match status {
-        Some(st) if st.phase == "running" => {
-            if !st.audio_sink_ready || !st.audio_capture_alive {
-                return ("input-gaming", Some("dialog-warning"));
-            }
-            let bat_icon = battery_icon_name(
-                st.battery_percent,
-                st.charging_state.as_deref(),
-                st.connection == "wired",
-            );
-            ("input-gaming", Some(bat_icon))
-        }
-        Some(st) if !st.unsupported_devices.is_empty() => ("dialog-warning", None),
-        Some(_) => ("input-gaming", None),
-        None => ("media-playback-pause", None),
-    }
-}
-
-#[cfg(unix)]
-fn battery_icon_name(
-    percent: Option<u8>,
-    charging_state: Option<&str>,
-    wired: bool,
-) -> &'static str {
-    let charging = charging_state == Some("charging");
-    let full = charging_state == Some("full");
-    if wired && percent.is_none() {
-        return "network-wired";
-    }
-    if full {
-        return "battery-100-charged";
-    }
-    match (percent, charging) {
-        (Some(0..=15), false) => "battery-caution",
-        (Some(0..=35), true) => "battery-020-charging",
-        (Some(16..=35), false) => "battery-020",
-        (Some(36..=55), false) => "battery-040",
-        (Some(36..=55), true) => "battery-040-charging",
-        (Some(56..=75), false) => "battery-060",
-        (Some(56..=75) | None, true) => "battery-060-charging",
-        (Some(76..=92), false) => "battery-080",
-        (Some(76..=92), true) => "battery-080-charging",
-        (Some(_), false) => "battery-100",
-        (Some(_), true) => "battery-100-charging",
-        (None, false) => "input-gaming",
-    }
-}
-
-/// Builds a short, calm Apple-style 2-line tooltip `(title, body)`.
+/// Builds a concise 2-line tooltip `(title, body)` with zero emojis and honest affordances.
 #[must_use]
 pub fn format_tooltip(state: &PolledState) -> (String, String) {
-    let title = format_header(state.status.as_ref());
-    let body = match state.status.as_ref() {
-        Some(st) if st.phase == "running" && (!st.audio_sink_ready || !st.audio_capture_alive) => {
-            "⚠ Audio unavailable".to_owned()
+    let st = state.status.as_ref();
+    let title = if st.is_some() {
+        format_header(st)
+    } else {
+        "sensed".to_owned()
+    };
+    let sub = format_subtitle(st);
+    let body = match st {
+        Some(s)
+            if s.phase == "running"
+                && s.audio_sink_ready
+                && s.audio_capture_alive
+                && !s.active_profile.is_empty()
+                && s.active_profile != "default" =>
+        {
+            format!("{sub} · {}", humanize_profile_name(&s.active_profile))
         }
-        Some(st) if st.phase == "running" => {
-            let sub = format_subtitle(Some(st)).unwrap_or_default();
-            if st.active_profile.is_empty() || st.active_profile == "default" {
-                sub
-            } else {
-                format!("{sub}  ·  {}", st.active_profile)
-            }
-        }
-        Some(st) if !st.unsupported_devices.is_empty() => {
-            format_subtitle(Some(st)).unwrap_or_else(|| "sensed".to_owned())
-        }
-        Some(_) => "Waiting · sensed".to_owned(),
-        None => "Click to start".to_owned(),
+        _ => sub,
     };
     (title, body)
 }
@@ -381,7 +348,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn derive_state_and_header_are_concise_and_clear() {
+    fn derive_state_and_formatting_follow_apple_spec() {
         let running = DaemonStatus {
             phase: "running".to_owned(),
             model: "Flydigi APEX 6 Pro (k6, DeviceType 150)".to_owned(),
@@ -395,28 +362,62 @@ mod tests {
             ..DaemonStatus::default()
         };
         assert_eq!(format_header(Some(&running)), "APEX 6 Pro");
-        assert_eq!(
-            format_subtitle(Some(&running)).as_deref(),
-            Some("Wireless  ·  80%")
-        );
+        assert_eq!(format_subtitle(Some(&running)), "Wireless · 80%");
+        assert_eq!(humanize_profile_name("action-shooter"), "Action Shooter");
         assert_eq!(format_about_label(), format!("sensed {APP_VERSION}"));
+
+        let (t, b) = format_tooltip(&PolledState {
+            visual: derive_icon_state(Some(&running)),
+            status: Some(running.clone()),
+            profiles: vec![],
+        });
+        assert_eq!(t, "APEX 6 Pro");
+        assert_eq!(b, "Wireless · 80% · Action Shooter");
 
         let degraded = DaemonStatus {
             audio_capture_alive: false,
-            ..running
+            ..running.clone()
         };
         assert_eq!(
             derive_icon_state(Some(&degraded)).primary,
             PrimaryState::Degraded
         );
+        assert_eq!(format_subtitle(Some(&degraded)), "Audio unavailable");
+
+        let low = DaemonStatus {
+            battery_percent: Some(18),
+            ..running.clone()
+        };
         assert_eq!(
-            format_subtitle(Some(&degraded)).as_deref(),
-            Some("⚠ Audio unavailable")
+            derive_icon_state(Some(&low)).primary,
+            PrimaryState::LowBattery {
+                battery_pct: 18,
+                critical: false
+            }
         );
+        assert_eq!(format_subtitle(Some(&low)), "Wireless · 18% · Low");
+
+        let crit = DaemonStatus {
+            battery_percent: Some(8),
+            ..running
+        };
+        assert_eq!(
+            derive_icon_state(Some(&crit)).primary,
+            PrimaryState::LowBattery {
+                battery_pct: 8,
+                critical: true
+            }
+        );
+
         assert_eq!(format_header(None), "sensed Off");
+        assert_eq!(format_subtitle(None), "Service stopped");
         assert_eq!(
             format_header(Some(&DaemonStatus::default())),
             "No Controller"
+        );
+        assert_eq!(
+            format_subtitle(Some(&DaemonStatus::default())),
+            "Waiting for connection"
         );
     }
 }
