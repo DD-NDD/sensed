@@ -528,7 +528,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 
 [[package]]
 name = "sensed-audio"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libloading",
  "sensed-core",
@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "sensed-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "clap",
  "libc",
@@ -559,18 +559,18 @@ dependencies = [
 
 [[package]]
 name = "sensed-core"
-version = "0.2.2"
+version = "0.2.3"
 
 [[package]]
 name = "sensed-dsp"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "sensed-core",
 ]
 
 [[package]]
 name = "sensed-hid"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "libc",
  "rustix",
@@ -582,7 +582,7 @@ dependencies = [
 
 [[package]]
 name = "sensed-profiles"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "rustix",
  "serde",
@@ -590,14 +590,14 @@ dependencies = [
 
 [[package]]
 name = "sensed-proto"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "sensed-core",
 ]
 
 [[package]]
 name = "sensed-tray"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "serde",
  "serde_json",
@@ -610,7 +610,7 @@ dependencies = [
 
 [[package]]
 name = "sensed-uhid"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "sensed-core",
  "sensed-proto",
