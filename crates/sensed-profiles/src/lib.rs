@@ -191,6 +191,14 @@ pub struct HapticsProfile {
     pub auto_gain_target_ratio: f64,
     /// Enable C1 `tanh` soft-knee clamping (`84 -> 112`).
     pub soft_knee_limiter: bool,
+    /// Enable optional 2 kHz peaking EQ to tame physical VCM chassis resonance.
+    pub vcm_eq_enabled: bool,
+    /// Peaking EQ center frequency in Hz (`30.0..=400.0`).
+    pub vcm_eq_freq_hz: f64,
+    /// Peaking EQ gain in dB (`-12.0..=6.0`).
+    pub vcm_eq_gain_db: f64,
+    /// Peaking EQ quality factor `Q` (`0.5..=8.0`).
+    pub vcm_eq_q: f64,
 }
 
 impl Default for HapticsProfile {
@@ -216,6 +224,10 @@ impl Default for HapticsProfile {
             auto_gain_max: 4.0,
             auto_gain_target_ratio: 0.55,
             soft_knee_limiter: true,
+            vcm_eq_enabled: false,
+            vcm_eq_freq_hz: 65.0,
+            vcm_eq_gain_db: -4.0,
+            vcm_eq_q: 2.0,
         }
     }
 }

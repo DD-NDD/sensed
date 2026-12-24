@@ -257,6 +257,10 @@ fn apply_haptics_kv(p: &mut HapticsProfile, key: &str, val: &str) {
         "rumble_texture" => set_bool(&mut p.rumble_texture, val),
         "auto_gain" => set_bool(&mut p.auto_gain, val),
         "soft_knee_limiter" => set_bool(&mut p.soft_knee_limiter, val),
+        "vcm_eq_enabled" => set_bool(&mut p.vcm_eq_enabled, val),
+        "vcm_eq_freq_hz" => set_clamped(&mut p.vcm_eq_freq_hz, val, 30.0, 400.0),
+        "vcm_eq_gain_db" => set_clamped(&mut p.vcm_eq_gain_db, val, -12.0, 6.0),
+        "vcm_eq_q" => set_clamped(&mut p.vcm_eq_q, val, 0.5, 8.0),
         _ => {}
     }
     if p.auto_gain_max < p.auto_gain_min {
@@ -434,13 +438,18 @@ pub fn tune_haptics_kv(prof: &mut HapticsProfile, key: &str, val: &str) -> Resul
             }
             _ => Err("invalid_dual_policy".to_owned()),
         },
-        "mix_rumble_with_pcm" | "rumble_texture" | "auto_gain" | "soft_knee_limiter" => {
+        "mix_rumble_with_pcm"
+        | "rumble_texture"
+        | "auto_gain"
+        | "soft_knee_limiter"
+        | "vcm_eq_enabled" => {
             let b = parse_bool(trimmed).ok_or_else(|| "invalid_bool".to_owned())?;
             match key {
                 "mix_rumble_with_pcm" => prof.mix_rumble_with_pcm = b,
                 "rumble_texture" => prof.rumble_texture = b,
                 "auto_gain" => prof.auto_gain = b,
                 "soft_knee_limiter" => prof.soft_knee_limiter = b,
+                "vcm_eq_enabled" => prof.vcm_eq_enabled = b,
                 _ => unreachable!(),
             }
             Ok(())
@@ -456,7 +465,10 @@ pub fn tune_haptics_kv(prof: &mut HapticsProfile, key: &str, val: &str) -> Resul
         | "rumble_texture_hold_ms"
         | "auto_gain_min"
         | "auto_gain_max"
-        | "auto_gain_target_ratio" => {
+        | "auto_gain_target_ratio"
+        | "vcm_eq_freq_hz"
+        | "vcm_eq_gain_db"
+        | "vcm_eq_q" => {
             let v = trimmed
                 .parse::<f64>()
                 .ok()
@@ -475,6 +487,9 @@ pub fn tune_haptics_kv(prof: &mut HapticsProfile, key: &str, val: &str) -> Resul
                 "auto_gain_min" => prof.auto_gain_min = v.clamp(0.1, 4.0),
                 "auto_gain_max" => prof.auto_gain_max = v.clamp(0.5, 6.0),
                 "auto_gain_target_ratio" => prof.auto_gain_target_ratio = v.clamp(0.15, 0.95),
+                "vcm_eq_freq_hz" => prof.vcm_eq_freq_hz = v.clamp(30.0, 400.0),
+                "vcm_eq_gain_db" => prof.vcm_eq_gain_db = v.clamp(-12.0, 6.0),
+                "vcm_eq_q" => prof.vcm_eq_q = v.clamp(0.5, 8.0),
                 _ => unreachable!(),
             }
             if prof.auto_gain_max < prof.auto_gain_min {
@@ -524,6 +539,10 @@ fn haptics_entries(prof: &HapticsProfile) -> Vec<(&'static str, String)> {
             format_float(prof.auto_gain_target_ratio),
         ),
         ("soft_knee_limiter", prof.soft_knee_limiter.to_string()),
+        ("vcm_eq_enabled", prof.vcm_eq_enabled.to_string()),
+        ("vcm_eq_freq_hz", format_float(prof.vcm_eq_freq_hz)),
+        ("vcm_eq_gain_db", format_float(prof.vcm_eq_gain_db)),
+        ("vcm_eq_q", format_float(prof.vcm_eq_q)),
     ]
 }
 

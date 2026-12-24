@@ -266,6 +266,7 @@ pub fn discover_unsupported_gamepads(bound_container: Option<&str>) -> Vec<Unsup
         let mut pid = 0_u16;
         let mut name = String::new();
         let mut phys = String::new();
+        let mut uniq = String::new();
         for line in uevent.lines() {
             if let Some(id) = line.strip_prefix("HID_ID=") {
                 let mut parts = id.split(':');
@@ -282,10 +283,17 @@ pub fn discover_unsupported_gamepads(bound_container: Option<&str>) -> Vec<Unsup
                 s.trim().clone_into(&mut name);
             } else if let Some(s) = line.strip_prefix("HID_PHYS=") {
                 s.trim().clone_into(&mut phys);
+            } else if let Some(s) = line.strip_prefix("HID_UNIQ=") {
+                s.trim().clone_into(&mut uniq);
             }
         }
-        // Skip sensed's own virtual DualSense and the supported APEX 6 Pro family.
-        if (vid == 0x054C && pid == 0x0CE6 && phys == "sensed/input0")
+        // Skip sensed's own virtual DualSense (UHID or USB/IP; hid-playstation reverses HID_UNIQ)
+        // and the supported APEX 6 Pro family.
+        if (vid == 0x054C
+            && pid == 0x0CE6
+            && (phys == "sensed/input0"
+                || uniq.eq_ignore_ascii_case("02:53:45:4e:53:01")
+                || uniq.eq_ignore_ascii_case("01:53:4e:45:53:02")))
             || (vid == VENDOR_ID && pid == PRODUCT_ID)
         {
             continue;

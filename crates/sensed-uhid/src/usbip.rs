@@ -557,7 +557,17 @@ impl SharedUsbipState {
                 }
                 return (0, Vec::new());
             }
-            // Acknowledge other audio class requests (e.g. endpoint sample rate 48 kHz) safely.
+            // Return 48 kHz LE24 for UAC1 endpoint sampling-frequency GET_CUR (needed by Linux snd-usb-audio).
+            if self.include_audio
+                && recipient == 0x02
+                && is_in
+                && b_request == UAC_GET_CUR
+                && (w_value >> 8) == 0x01
+            {
+                let rate = [0x80_u8, 0xBB, 0x00];
+                return (0, rate[..max_len.min(3)].to_vec());
+            }
+            // Acknowledge other audio class requests (e.g. endpoint sample rate SET_CUR) safely.
             if is_in {
                 return (0, vec![0_u8; max_len.min(3)]);
             }
@@ -682,6 +692,16 @@ fn read_body_exact(
     Ok(())
 }
 
+struct PendingAudioRet {
+    seqnum: u32,
+    devid: u32,
+    ep: u32,
+    direction: u32,
+    out_actual: u32,
+    iso_descs: Vec<[u8; 16]>,
+    due: std::time::Instant,
+}
+
 #[allow(clippy::too_many_lines)]
 fn handle_client(
     mut stream: TcpStream,
@@ -690,7 +710,7 @@ fn handle_client(
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(4)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
 
     // Phase 1: OP_REQ_DEVLIST or OP_REQ_IMPORT
@@ -761,7 +781,42 @@ fn handle_client(
     let mut hdr = [0_u8; 48];
     let mut out_payload: Vec<u8> = Vec::with_capacity(512);
     let mut iso_descs: Vec<[u8; 16]> = Vec::with_capacity(16);
+    let mut pending_audio: VecDeque<PendingAudioRet> = VecDeque::with_capacity(8);
+    let mut iso_next_due: Option<std::time::Instant> = None;
     while !stop.load(Ordering::Acquire) {
+        let now = std::time::Instant::now();
+        let mut write_err = false;
+        while let Some(front) = pending_audio.front() {
+            if front.due > now {
+                break;
+            }
+            if let Some(a) = pending_audio.pop_front() {
+                let iso_opt = if a.iso_descs.is_empty() {
+                    None
+                } else {
+                    Some(a.iso_descs.as_slice())
+                };
+                if write_ret_submit(
+                    &mut stream,
+                    a.seqnum,
+                    a.devid,
+                    a.ep,
+                    a.direction,
+                    0,
+                    &[],
+                    a.out_actual,
+                    iso_opt,
+                )
+                .is_err()
+                {
+                    write_err = true;
+                    break;
+                }
+            }
+        }
+        if write_err {
+            break;
+        }
         let mut ready_in: Vec<(PendingInUrb, [u8; 64])> = Vec::new();
         {
             let mut st = state
@@ -811,7 +866,10 @@ fn handle_client(
         match cmd {
             USBIP_CMD_UNLINK => {
                 let unlink_seq = u32::from_be_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]);
-                let removed = {
+                let before_audio = pending_audio.len();
+                pending_audio.retain(|u| u.seqnum != unlink_seq);
+                let removed_audio = pending_audio.len() != before_audio;
+                let removed = removed_audio || {
                     let mut st = state
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -972,25 +1030,47 @@ fn handle_client(
                             }
                         }
                     }
-                    let iso_opt = if iso_descs.is_empty() {
-                        None
+                    // Pace ISO OUT completions to real-time 48 kHz 4ch s16le (384 B/ms) so
+                    // virtual host controllers (Linux vhci-hcd / usbip-win2) do not flood PCM.
+                    let now_iso = std::time::Instant::now();
+                    let min_base = now_iso
+                        .checked_sub(Duration::from_millis(8))
+                        .unwrap_or(now_iso);
+                    let base = iso_next_due.unwrap_or(now_iso).max(min_base);
+                    let dur_us = (u64::from(out_actual) * 1_000_000) / 384_000;
+                    let due = base + Duration::from_micros(dur_us.max(500));
+                    iso_next_due = Some(due);
+                    if due <= now_iso || pending_audio.len() >= 8 {
+                        let iso_opt = if iso_descs.is_empty() {
+                            None
+                        } else {
+                            Some(iso_descs.as_slice())
+                        };
+                        if write_ret_submit(
+                            &mut stream,
+                            seqnum,
+                            devid,
+                            ep,
+                            direction,
+                            0,
+                            &[],
+                            out_actual,
+                            iso_opt,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
                     } else {
-                        Some(iso_descs.as_slice())
-                    };
-                    if write_ret_submit(
-                        &mut stream,
-                        seqnum,
-                        devid,
-                        ep,
-                        direction,
-                        0,
-                        &[],
-                        out_actual,
-                        iso_opt,
-                    )
-                    .is_err()
-                    {
-                        break;
+                        pending_audio.push_back(PendingAudioRet {
+                            seqnum,
+                            devid,
+                            ep,
+                            direction,
+                            out_actual,
+                            iso_descs: iso_descs.clone(),
+                            due,
+                        });
                     }
                 } else if write_ret_submit(
                     &mut stream,
@@ -1176,6 +1256,15 @@ pub fn find_usbip_exe() -> Option<std::path::PathBuf> {
             }
         }
     }
+    #[cfg(unix)]
+    {
+        for path in ["/usr/bin/usbip", "/usr/sbin/usbip", "/sbin/usbip"] {
+            let cand = std::path::Path::new(path);
+            if cand.is_file() {
+                return Some(cand.to_path_buf());
+            }
+        }
+    }
     None
 }
 
@@ -1353,6 +1442,11 @@ mod tests {
             (0, Vec::new())
         );
         assert!(!st.audio_muted);
+        // Endpoint GET_CUR sample-rate (bmRequestType=0xA2, wIndex=0x0001) returns 48 kHz LE24.
+        assert_eq!(
+            st.handle_control_transfer([0xA2, 0x81, 0x00, 0x01, 0x01, 0x00, 3, 0], &[], 3),
+            (0, vec![0x80, 0xBB, 0x00])
+        );
         // GET_REPORT with Input type (0x01) must NOT return Feature 0x05.
         assert_eq!(
             st.handle_control_transfer(

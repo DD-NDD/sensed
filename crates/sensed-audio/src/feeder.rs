@@ -6,7 +6,9 @@
 
 use sensed_core::HapticBlock2k;
 use sensed_dsp::decimator::Decimator2k;
+use std::collections::VecDeque;
 use std::sync::atomic::AtomicBool;
+use std::time::{Duration, Instant};
 
 /// 4 ms capture chunks at 48 kHz (`192` frames = `1536 B`; 2 chunks = 1 8 ms block).
 pub const CAPTURE_FRAMES: usize = 192;
@@ -14,6 +16,50 @@ pub const CAPTURE_FRAMES: usize = 192;
 pub const BYTES_PER_FRAME: usize = 8;
 /// Byte size per 4 ms capture read.
 pub const CAPTURE_CHUNK_BYTES: usize = CAPTURE_FRAMES * BYTES_PER_FRAME;
+/// Maximum queued 8 ms haptics blocks before producer drops oldest (`48 ms` hard cap).
+pub const WAVE_QUEUE_MAX_BLOCKS: usize = 6;
+/// Target steady-state depth retained when draining burst excess (`<= 32 ms`).
+pub const WAVE_QUEUE_DRAIN_TARGET: usize = 4;
+/// Maximum block age before consumer discards it as stale.
+pub const WAVE_STALE_AGE: Duration = Duration::from_millis(48);
+
+/// Pushes one 8 ms block into the bounded queue; returns `true` if the oldest block was evicted.
+pub fn push_haptic_block(
+    queue: &mut VecDeque<(HapticBlock2k, Instant)>,
+    block: HapticBlock2k,
+    now: Instant,
+) -> bool {
+    let mut overflowed = false;
+    while queue.len() >= WAVE_QUEUE_MAX_BLOCKS {
+        let _ = queue.pop_front();
+        overflowed = true;
+    }
+    queue.push_back((block, now));
+    overflowed
+}
+
+/// Pops the next fresh 8 ms block, pruning stale entries and capping burst backlog to
+/// [`WAVE_QUEUE_DRAIN_TARGET`] so steady-state latency never drifts upward.
+/// Returns `(chosen_block, dropped_count)`.
+pub fn pop_haptic_block(
+    queue: &mut VecDeque<(HapticBlock2k, Instant)>,
+    now: Instant,
+) -> (Option<HapticBlock2k>, u64) {
+    let mut dropped = 0_u64;
+    while let Some(&(_, ts)) = queue.front() {
+        if now.duration_since(ts) > WAVE_STALE_AGE {
+            let _ = queue.pop_front();
+            dropped += 1;
+        } else {
+            break;
+        }
+    }
+    while queue.len() > WAVE_QUEUE_DRAIN_TARGET {
+        let _ = queue.pop_front();
+        dropped += 1;
+    }
+    (queue.pop_front().map(|(b, _)| b), dropped)
+}
 
 /// Shared live status flags exposed by audio endpoints on all platforms.
 #[derive(Debug, Default)]
@@ -126,5 +172,34 @@ mod tests {
             feeder.push_pcm(chunk, |b| blocks.push(b));
         }
         assert_eq!(blocks.len(), 1);
+    }
+
+    #[test]
+    fn queue_policy_caps_backlog_and_drops_stale_blocks() {
+        let mut q = VecDeque::new();
+        let t0 = Instant::now();
+        let mk = |seq: u32| HapticBlock2k {
+            left: [0; 16],
+            right: [0; 16],
+            sequence: seq,
+        };
+        assert!(!push_haptic_block(&mut q, mk(1), t0));
+        assert!(!push_haptic_block(&mut q, mk(2), t0));
+        assert!(!push_haptic_block(&mut q, mk(3), t0));
+        assert!(!push_haptic_block(&mut q, mk(4), t0));
+        assert!(!push_haptic_block(&mut q, mk(5), t0));
+        assert!(!push_haptic_block(&mut q, mk(6), t0));
+        assert!(push_haptic_block(&mut q, mk(7), t0));
+        assert_eq!(q.len(), WAVE_QUEUE_MAX_BLOCKS);
+
+        let (chosen, dropped) = pop_haptic_block(&mut q, t0 + Duration::from_millis(4));
+        assert_eq!(dropped, 2);
+        assert_eq!(chosen.expect("fresh block").sequence, 4);
+        assert_eq!(q.len(), 3);
+
+        let (stale_chosen, stale_dropped) =
+            pop_haptic_block(&mut q, t0 + Duration::from_millis(60));
+        assert!(stale_chosen.is_none());
+        assert_eq!(stale_dropped, 3);
     }
 }

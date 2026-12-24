@@ -286,6 +286,9 @@ struct StatusSnapshot {
     haptic_frames: u64,
     audio_sink_ready: bool,
     audio_capture_alive: bool,
+    audio_channels: u8,
+    audio_haptics_active: bool,
+    audio_mode: String,
     waveform_overflow_drops: u64,
     waveform_stale_drops: u64,
     auto_pcm_gain: f64,
@@ -709,7 +712,23 @@ fn build_snapshot(
     limiter_gr_db: f64,
     rgb_enabled: bool,
     auto_switch_enabled: bool,
+    last_pcm_haptics_at: Option<Instant>,
+    last_hid_output_at: Option<Instant>,
 ) -> StatusSnapshot {
+    let sink_ready = audio_health.sink_ready.load(Ordering::Acquire);
+    let window = Duration::from_secs(2);
+    let pcm_live = last_pcm_haptics_at.is_some_and(|t| t.elapsed() < window);
+    let hid_live = last_hid_output_at.is_some_and(|t| t.elapsed() < window);
+    let audio_channels = if sink_ready { 4 } else { 0 };
+    let audio_mode = if pcm_live {
+        "hd_4ch"
+    } else if hid_live {
+        "hid_only"
+    } else if sink_ready {
+        "idle"
+    } else {
+        "off"
+    };
     let battery = ctrl.and_then(|c| c.actor.telemetry().battery());
     let charging_state = battery.map(|b| {
         match b.state {
@@ -760,8 +779,11 @@ fn build_snapshot(
         haptic_frames: ctrl.map_or(0, |c| {
             c.actor.telemetry().haptic_frames.load(Ordering::Acquire)
         }),
-        audio_sink_ready: audio_health.sink_ready.load(Ordering::Acquire),
+        audio_sink_ready: sink_ready,
         audio_capture_alive: audio_health.capture_alive.load(Ordering::Acquire),
+        audio_channels,
+        audio_haptics_active: pcm_live,
+        audio_mode: audio_mode.to_owned(),
         waveform_overflow_drops: ovf,
         waveform_stale_drops: stale,
         auto_pcm_gain,
@@ -823,11 +845,9 @@ fn run_daemon(
                     let mut q = q_cb
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if q.len() >= 6 {
-                        let _ = q.pop_front();
+                    if sensed_audio::feeder::push_haptic_block(&mut q, block, Instant::now()) {
                         ovf_cb.fetch_add(1, Ordering::Release);
                     }
-                    q.push_back((block, Instant::now()));
                 });
             }))
         } else {
@@ -875,6 +895,8 @@ fn run_daemon(
         0.0,
         store.config.rgb.enabled,
         store.config.auto_switch.enabled,
+        None,
+        None,
     );
     let ipc_state = Arc::new(Mutex::new(IpcState {
         manual: initial_profile.map(str::to_owned),
@@ -915,6 +937,8 @@ fn run_daemon(
     let mut last_heartbeat = Instant::now();
     let mut last_bat_poll = Instant::now();
     let mut last_status_write = Instant::now();
+    let mut last_pcm_haptics_at: Option<Instant> = None;
+    let mut last_hid_output_at: Option<Instant> = None;
     let mut last_unsup_scan: Option<Instant> = None;
     let mut last_connect_try: Option<Instant> = None;
     let mut last_xinput_try: Option<Instant> = None;
@@ -1086,12 +1110,21 @@ fn run_daemon(
                         if out.has_rumble() {
                             rumble_low = out.rumble_low;
                             rumble_high = out.rumble_high;
+                            if rumble_low > 0 || rumble_high > 0 {
+                                last_hid_output_at = Some(Instant::now());
+                            }
                         }
                         if let Some(fx) = out.left_trigger {
                             left_fx = decode_trigger_block(&fx);
+                            if !matches!(left_fx, TriggerEffect::Off) {
+                                last_hid_output_at = Some(Instant::now());
+                            }
                         }
                         if let Some(fx) = out.right_trigger {
                             right_fx = decode_trigger_block(&fx);
+                            if !matches!(right_fx, TriggerEffect::Off) {
+                                last_hid_output_at = Some(Instant::now());
+                            }
                         }
                         if rgb_enabled
                             && let Some(color) = out.lightbar
@@ -1122,17 +1155,17 @@ fn run_daemon(
                 let mut q = wave_queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut chosen = None;
-                while let Some((b, ts)) = q.pop_front() {
-                    if now.duration_since(ts) > Duration::from_millis(48) {
-                        stale_drops.fetch_add(1, Ordering::Release);
-                        continue;
-                    }
-                    chosen = Some(b);
-                    break;
+                let (chosen, dropped) = sensed_audio::feeder::pop_haptic_block(&mut q, now);
+                if dropped > 0 {
+                    stale_drops.fetch_add(dropped, Ordering::Release);
                 }
                 chosen
             };
+            if let Some(ref b) = block
+                && (b.left.iter().any(|&s| s.abs() > 8) || b.right.iter().any(|&s| s.abs() > 8))
+            {
+                last_pcm_haptics_at = Some(now);
+            }
             let t_tuning = TriggerTuning {
                 aim_feedback_scale: active_prof.aim_feedback_scale,
                 deep_feedback_scale: active_prof.deep_feedback_scale,
@@ -1177,6 +1210,12 @@ fn run_daemon(
                     gamma: active_prof.rumble_gamma,
                     hold_ms: active_prof.rumble_texture_hold_ms,
                 },
+                eq: sensed_dsp::eq::EqConfig {
+                    enabled: active_prof.vcm_eq_enabled,
+                    freq_hz: active_prof.vcm_eq_freq_hz,
+                    gain_db: active_prof.vcm_eq_gain_db,
+                    q: active_prof.vcm_eq_q,
+                },
             };
             let res = pipeline.render_pair(
                 &p_cfg,
@@ -1217,6 +1256,8 @@ fn run_daemon(
                     res.limiter_gr_db,
                     rgb_enabled,
                     auto_switch_enabled,
+                    last_pcm_haptics_at,
+                    last_hid_output_at,
                 );
                 if let Ok(mut st) = ipc_state.try_lock() {
                     snap.unsupported_devices.clone_from(&st.unsupported_devices);

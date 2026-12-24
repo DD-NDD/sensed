@@ -2,6 +2,7 @@
 //! per-sample smoothing, click-free trigger crossfading, and underrun tail decay.
 
 use crate::arbiter::{ArbiterInput, DualPolicy, TriggerArbiter};
+use crate::eq::{EqConfig, PeakingEq};
 use crate::limiter::{AgcConfig, RmsThermalLimiter, SlowMakeupAgc, soft_knee_clamp};
 use crate::shaper::{ShaperConfig, ShaperSide, TransientShaper};
 use sensed_core::{HapticBlock2k, MotorFrame, MotorSubframe, TriggerRoute};
@@ -51,6 +52,8 @@ pub struct PipelineConfig {
     pub agc: AgcConfig,
     /// Dual-harmonic transient shaper configuration.
     pub shaper: ShaperConfig,
+    /// Optional peaking EQ compensating physical VCM chassis resonance.
+    pub eq: EqConfig,
 }
 
 impl Default for PipelineConfig {
@@ -64,6 +67,7 @@ impl Default for PipelineConfig {
             dual_policy: DualPolicy::Priority,
             agc: AgcConfig::default(),
             shaper: ShaperConfig::default(),
+            eq: EqConfig::default(),
         }
     }
 }
@@ -145,6 +149,8 @@ pub struct HapticsPipeline {
     arbiter: TriggerArbiter,
     left_shaper: TransientShaper,
     right_shaper: TransientShaper,
+    eq_left: PeakingEq,
+    eq_right: PeakingEq,
     tail_l: f64,
     tail_r: f64,
     in_underrun: bool,
@@ -171,6 +177,8 @@ impl HapticsPipeline {
             arbiter: TriggerArbiter::new(),
             left_shaper: TransientShaper::new(),
             right_shaper: TransientShaper::new(),
+            eq_left: PeakingEq::new(),
+            eq_right: PeakingEq::new(),
             tail_l: 0.0,
             tail_r: 0.0,
             in_underrun: false,
@@ -321,12 +329,12 @@ impl HapticsPipeline {
             1.0
         };
         let tex_l = self.left_shaper.render_block(
-            (f64::from(rumble_low) / 255.0) * r_scale,
+            f64::from(rumble_low) / 255.0,
             cfg.shaper,
             LEFT_GRIP_SHAPER,
         );
         let tex_r = self.right_shaper.render_block(
-            (f64::from(rumble_high) / 255.0) * r_scale,
+            f64::from(rumble_high) / 255.0,
             cfg.shaper,
             RIGHT_GRIP_SHAPER,
         );
@@ -351,6 +359,7 @@ impl HapticsPipeline {
         self.prev_duck = duck;
 
         // Per-sample ramping for both AGC gain and trigger duck removes block-boundary pops.
+        // Apply r_scale after the shaper so rumble_scale > 1.0 is not clipped at 1.0 before gamma.
         let mut grip_l = [0.0_f64; 16];
         let mut grip_r = [0.0_f64; 16];
         let add_tex = cfg.mix_rumble_with_pcm || !has_pcm;
@@ -358,10 +367,10 @@ impl HapticsPipeline {
             let t = f64::from(u8::try_from(i).unwrap_or(15) + 1) / 16.0;
             let g = start_agc + (agc_gain - start_agc) * t;
             let d = start_duck + (duck - start_duck) * t;
-            let tl = if add_tex { tex_l[i] } else { 0.0 };
-            let tr = if add_tex { tex_r[i] } else { 0.0 };
-            grip_l[i] = (pcm_l[i] * g + tl) * d;
-            grip_r[i] = (pcm_r[i] * g + tr) * d;
+            let tl = if add_tex { tex_l[i] * r_scale } else { 0.0 };
+            let tr = if add_tex { tex_r[i] * r_scale } else { 0.0 };
+            grip_l[i] = self.eq_left.process((pcm_l[i] * g + tl) * d, cfg.eq);
+            grip_r[i] = self.eq_right.process((pcm_r[i] * g + tr) * d, cfg.eq);
         }
 
         // Duck is already smoothly applied sample-by-sample above, so pass 1.0 here.
@@ -523,6 +532,41 @@ mod tests {
                 .iter()
                 .all(|s| s.trigger.unsigned_abs() < 127),
             "weighted mix should not hard-clip to 127"
+        );
+    }
+
+    #[test]
+    fn rumble_scale_above_one_boosts_strong_recoil() {
+        let measure_rms = |scale: f64| -> f64 {
+            let mut pipe = HapticsPipeline::new();
+            let cfg = PipelineConfig {
+                rumble_scale: scale,
+                agc: crate::limiter::AgcConfig {
+                    rms_target: 100.0,
+                    ..crate::limiter::AgcConfig::default()
+                },
+                ..PipelineConfig::default()
+            };
+            let mut sum_sq = 0.0_f64;
+            for _ in 0..4 {
+                let r = pipe.render_pair(&cfg, None, 199, 249, [0; 16], [0; 16], false, false);
+                for s in r
+                    .first_half
+                    .subframes
+                    .iter()
+                    .chain(&r.second_half.subframes)
+                {
+                    let v = f64::from(s.right_grip);
+                    sum_sq += v * v;
+                }
+            }
+            (sum_sq / 64.0).sqrt()
+        };
+        let base = measure_rms(1.0);
+        let boosted = measure_rms(1.45);
+        assert!(
+            boosted > base * 1.15,
+            "expected rumble_scale=1.45 to boost strong recoil: base={base:.1}, boosted={boosted:.1}"
         );
     }
 }

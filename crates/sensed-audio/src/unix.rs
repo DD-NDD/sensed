@@ -89,8 +89,12 @@ pub fn build_null_sink_args(sink_name: &str) -> Vec<String> {
         "rate=48000".to_owned(),
         "format=s16le".to_owned(),
         "sink_properties=device.description=\"DualSense\\ Wireless\\ Controller\" \
-         node.description=\"Wireless\\ Controller\" \
-         device.product.name=\"Wireless\\ Controller\" \
+         node.description=\"DualSense\\ Wireless\\ Controller\" \
+         node.nick=\"DualSense\\ Wireless\\ Controller\" \
+         device.product.name=\"DualSense\\ Wireless\\ Controller\" \
+         device.class=\"sound\" \
+         device.icon_name=\"audio-card-analog\" \
+         device.bus=\"usb\" \
          device.vendor.id=\"0x054c\" device.product.id=\"0x0ce6\" \
          node.want-driver=\"false\" session.suspend-timeout-seconds=\"0\" \
          priority.session=0 priority.driver=0"
@@ -241,7 +245,7 @@ impl PulseSimpleStream {
         };
         let chunk = u32::try_from(CAPTURE_CHUNK_BYTES).unwrap_or(1536);
         let attr = PaBufferAttr {
-            maxlength: chunk * 4,
+            maxlength: chunk * 3,
             tlength: u32::MAX,
             prebuf: u32::MAX,
             minreq: u32::MAX,

@@ -22,6 +22,10 @@ use sensed_proto::dualsense::{DualSenseInputState, parse_output_report};
 use sensed_proto::trigger_effects::{
     TriggerEffect, TriggerRenderer, TriggerTuning, decode_trigger_block,
 };
+use sensed_uhid::usbip::{
+    USBIP_BUSID, USBIP_DEFAULT_PORT, UsbipBackend, attach_local_usbip, detach_local_usbip,
+    find_usbip_exe,
+};
 use sensed_uhid::{LinuxUhidBackend, UhidEvent, VirtualDualSense};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
@@ -91,6 +95,12 @@ enum Commands {
         /// Skip exclusive `EVIOCGRAB` on the physical gamepad (diagnostics only).
         #[arg(long)]
         no_grab: bool,
+        /// Expose a single composite USB `DualSense` (HID + 4ch UAC1) via Linux `vhci-hcd` USB/IP.
+        #[arg(long)]
+        usbip: bool,
+        /// Localhost TCP port used when `--usbip` is enabled.
+        #[arg(long, default_value_t = USBIP_DEFAULT_PORT)]
+        usbip_port: u16,
     },
     /// List attached compatible controllers and evdev nodes.
     List,
@@ -108,6 +118,18 @@ enum Commands {
         /// Maximum RAM-4 writes per session (`0` = unlimited).
         #[arg(long)]
         max_writes: u64,
+    },
+    /// Measure VCM grip resonance via IMU sweep and diagnose recent DSP telemetry.
+    Calibrate {
+        /// Skip hardware sweep and only analyze recent `journalctl` DSP telemetry.
+        #[arg(long)]
+        diagnose_only: bool,
+        /// Duration per frequency band in milliseconds.
+        #[arg(long, default_value_t = 450)]
+        band_ms: u64,
+        /// Sine drive amplitude (`16..=80` out of `127`).
+        #[arg(long, default_value_t = 56)]
+        amp: u8,
     },
 }
 
@@ -228,6 +250,9 @@ struct StatusSnapshot {
     haptic_frames: u64,
     audio_sink_ready: bool,
     audio_capture_alive: bool,
+    audio_channels: u8,
+    audio_haptics_active: bool,
+    audio_mode: String,
     waveform_overflow_drops: u64,
     waveform_stale_drops: u64,
     auto_pcm_gain: f64,
@@ -872,10 +897,17 @@ fn build_pipeline_config(prof: &HapticsProfile) -> PipelineConfig {
             gamma: prof.rumble_gamma,
             hold_ms: prof.rumble_texture_hold_ms,
         },
+        eq: sensed_dsp::eq::EqConfig {
+            enabled: prof.vcm_eq_enabled,
+            freq_hz: prof.vcm_eq_freq_hz,
+            gain_db: prof.vcm_eq_gain_db,
+            q: prof.vcm_eq_q,
+        },
     }
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::struct_excessive_bools)]
 struct SnapshotMetrics<'a> {
     ctrl: Option<&'a ConnectedController>,
     active_slug: &'a str,
@@ -883,7 +915,8 @@ struct SnapshotMetrics<'a> {
     prof: &'a HapticsProfile,
     inputs_sent: u64,
     outputs_received: u64,
-    audio: Option<&'a AudioEndpoint>,
+    audio_sink_ready: bool,
+    audio_capture_alive: bool,
     overflow_drops: u64,
     stale_drops: u64,
     auto_pcm_gain: f64,
@@ -891,6 +924,29 @@ struct SnapshotMetrics<'a> {
     rgb_enabled: bool,
     auto_switch_enabled: bool,
     tune_dirty: bool,
+    last_pcm_haptics_at: Option<Instant>,
+    last_hid_output_at: Option<Instant>,
+}
+
+fn classify_audio_mode(
+    sink_ready: bool,
+    last_pcm_haptics_at: Option<Instant>,
+    last_hid_output_at: Option<Instant>,
+) -> (u8, bool, &'static str) {
+    let window = Duration::from_secs(2);
+    let pcm_live = last_pcm_haptics_at.is_some_and(|t| t.elapsed() < window);
+    let hid_live = last_hid_output_at.is_some_and(|t| t.elapsed() < window);
+    let channels = if sink_ready { 4 } else { 0 };
+    let mode = if pcm_live {
+        "hd_4ch"
+    } else if hid_live {
+        "hid_only"
+    } else if sink_ready {
+        "idle"
+    } else {
+        "off"
+    };
+    (channels, pcm_live, mode)
 }
 
 fn build_status_snapshot(m: SnapshotMetrics<'_>) -> StatusSnapshot {
@@ -946,12 +1002,27 @@ fn build_status_snapshot(m: SnapshotMetrics<'_>) -> StatusSnapshot {
         haptic_frames: m.ctrl.map_or(0, |c| {
             c.actor.telemetry().haptic_frames.load(Ordering::Acquire)
         }),
-        audio_sink_ready: m
-            .audio
-            .is_some_and(|a| a.health.sink_ready.load(Ordering::Acquire)),
-        audio_capture_alive: m
-            .audio
-            .is_some_and(|a| a.health.capture_alive.load(Ordering::Acquire)),
+        audio_sink_ready: m.audio_sink_ready,
+        audio_capture_alive: m.audio_capture_alive,
+        audio_channels: classify_audio_mode(
+            m.audio_sink_ready,
+            m.last_pcm_haptics_at,
+            m.last_hid_output_at,
+        )
+        .0,
+        audio_haptics_active: classify_audio_mode(
+            m.audio_sink_ready,
+            m.last_pcm_haptics_at,
+            m.last_hid_output_at,
+        )
+        .1,
+        audio_mode: classify_audio_mode(
+            m.audio_sink_ready,
+            m.last_pcm_haptics_at,
+            m.last_hid_output_at,
+        )
+        .2
+        .to_owned(),
         waveform_overflow_drops: m.overflow_drops,
         waveform_stale_drops: m.stale_drops,
         auto_pcm_gain: m.auto_pcm_gain,
@@ -1021,11 +1092,41 @@ struct CachedControl {
     tune_dirty: bool,
 }
 
+enum PadBackend {
+    Uhid(VirtualDualSense<LinuxUhidBackend>),
+    Usbip(VirtualDualSense<UsbipBackend>),
+}
+
+impl PadBackend {
+    fn poll(&mut self) -> io::Result<Option<UhidEvent>> {
+        match self {
+            Self::Uhid(p) => p.poll(),
+            Self::Usbip(p) => p.poll(),
+        }
+    }
+
+    fn send_input_state(&mut self, state: &DualSenseInputState) -> io::Result<()> {
+        match self {
+            Self::Uhid(p) => p.send_input_state(state),
+            Self::Usbip(p) => p.send_input_state(state),
+        }
+    }
+
+    fn usbip_attached(&self) -> bool {
+        match self {
+            Self::Uhid(_) => false,
+            Self::Usbip(p) => p.backend().is_attached(),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_daemon(
     config_path: &Path,
     initial_profile: Option<String>,
     no_grab: bool,
+    use_usbip: bool,
+    usbip_port: u16,
 ) -> io::Result<()> {
     sensed_audio::init_pulse_env();
     install_signal_handlers();
@@ -1050,17 +1151,16 @@ fn run_daemon(
         Arc::new(Mutex::new(VecDeque::with_capacity(8)));
     let overflow_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let stale_drops = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    let audio = if store.config.audio.enabled {
+    let include_audio = store.config.audio.enabled;
+    let audio = if !use_usbip && include_audio {
         let q = Arc::clone(&wave_queue);
         let ovf = Arc::clone(&overflow_drops);
         let wd = Duration::from_millis(store.config.audio.watchdog_interval_ms.max(500));
         match AudioEndpoint::start(&store.config.audio.sink_name, wd, move |block| {
             let mut guard = q.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.len() >= 6 {
-                let _ = guard.pop_front();
+            if sensed_audio::feeder::push_haptic_block(&mut guard, block, Instant::now()) {
                 ovf.fetch_add(1, Ordering::Release);
             }
-            guard.push_back((block, Instant::now()));
         }) {
             Ok(ep) => {
                 tracing::info!(sink = %ep.sink_name(), "4-channel virtual haptics sink ready");
@@ -1075,6 +1175,61 @@ fn run_daemon(
         None
     };
 
+    let mut attached_vhci_port: Option<u32> = None;
+    let mut virtual_pad_init: Option<PadBackend> = None;
+    let mut usbip_capture_alive = false;
+    if use_usbip {
+        let q_cb = Arc::clone(&wave_queue);
+        let ovf_cb = Arc::clone(&overflow_drops);
+        let feeder = Arc::new(Mutex::new(sensed_audio::feeder::PcmHapticsFeeder::new()));
+        let mac = [0x02, 0x53, 0x45, 0x4E, 0x53, 0x01];
+        let sink_cb = if include_audio {
+            Some(Arc::new(move |pcm: &[u8]| {
+                let mut f = feeder
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                f.push_pcm(pcm, |block| {
+                    let mut q = q_cb
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if sensed_audio::feeder::push_haptic_block(&mut q, block, Instant::now()) {
+                        ovf_cb.fetch_add(1, Ordering::Release);
+                    }
+                });
+            }) as Arc<dyn Fn(&[u8]) + Send + Sync>)
+        } else {
+            None
+        };
+        let backend = UsbipBackend::start(usbip_port, mac, include_audio, sink_cb)?;
+        let port = backend.port();
+        tracing::info!(
+            port,
+            include_audio,
+            "USB/IP composite DualSense server listening on 127.0.0.1"
+        );
+        if find_usbip_exe().is_some() {
+            match attach_local_usbip(port, USBIP_BUSID) {
+                Ok(p) => {
+                    attached_vhci_port = p;
+                    tracing::info!(vhci_port = ?p, "attached composite DualSense via Linux vhci-hcd");
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        "auto usbip attach failed (try: sudo modprobe vhci-hcd && sudo usbip attach -r 127.0.0.1 -b {})",
+                        USBIP_BUSID
+                    );
+                }
+            }
+        } else {
+            tracing::warn!(
+                "usbip CLI not found (install via `sudo dnf install -y usbip`, then `sudo modprobe vhci-hcd && sudo usbip attach -r 127.0.0.1 -b {}`)",
+                USBIP_BUSID
+            );
+        }
+        virtual_pad_init = Some(PadBackend::Usbip(VirtualDualSense::create(backend, mac)?));
+    }
+
     let (init_slug, init_prof, init_source) = store.resolve(initial_profile.as_deref(), None, None);
     let init_snapshot = build_status_snapshot(SnapshotMetrics {
         ctrl: None,
@@ -1083,7 +1238,20 @@ fn run_daemon(
         prof: init_prof,
         inputs_sent: 0,
         outputs_received: 0,
-        audio: audio.as_ref(),
+        audio_sink_ready: if use_usbip {
+            include_audio
+        } else {
+            audio
+                .as_ref()
+                .is_some_and(|a| a.health.sink_ready.load(Ordering::Acquire))
+        },
+        audio_capture_alive: if use_usbip {
+            usbip_capture_alive
+        } else {
+            audio
+                .as_ref()
+                .is_some_and(|a| a.health.capture_alive.load(Ordering::Acquire))
+        },
         overflow_drops: 0,
         stale_drops: 0,
         auto_pcm_gain: 1.0,
@@ -1091,6 +1259,8 @@ fn run_daemon(
         rgb_enabled: store.config.rgb.enabled,
         auto_switch_enabled: store.config.auto_switch.enabled,
         tune_dirty: false,
+        last_pcm_haptics_at: None,
+        last_hid_output_at: None,
     });
     let init_status_json =
         serde_json::to_string(&init_snapshot).unwrap_or_else(|_| "{}".to_owned());
@@ -1144,9 +1314,11 @@ fn run_daemon(
     };
     let mut active_test: Option<ActiveTestPulse> = None;
     let mut last_game_active_at: Option<Instant> = None;
+    let mut last_pcm_haptics_at: Option<Instant> = None;
+    let mut last_hid_output_at: Option<Instant> = None;
     let mut previous_candidate = None;
     let mut ctrl: Option<ConnectedController> = None;
-    let mut virtual_pad: Option<VirtualDualSense<LinuxUhidBackend>> = None;
+    let mut virtual_pad: Option<PadBackend> = virtual_pad_init;
     let mut evdev: Option<LinuxEvdevInput> = None;
     let mut motion_proc = PassthroughMotion;
     let mut pipeline = HapticsPipeline::new();
@@ -1236,12 +1408,13 @@ fn run_daemon(
             if let Some(connected) = try_connect_controller(&store, &mut previous_candidate) {
                 ctrl = Some(connected);
                 last_evdev_try = None;
-                if virtual_pad.is_none()
+                if !use_usbip
+                    && virtual_pad.is_none()
                     && let Ok(uhid) = LinuxUhidBackend::open()
                     && let Ok(pad) =
                         VirtualDualSense::create(uhid, [0x02, 0x53, 0x45, 0x4E, 0x53, 0x01])
                 {
-                    virtual_pad = Some(pad);
+                    virtual_pad = Some(PadBackend::Uhid(pad));
                 }
             }
         }
@@ -1364,22 +1537,61 @@ fn run_daemon(
                         if let Some(out) = parse_output_report(&raw) {
                             outputs_received += 1;
                             if out.has_rumble() {
+                                let prev_low = rumble_low;
+                                let prev_high = rumble_high;
                                 rumble_low = out.rumble_low;
                                 rumble_high = out.rumble_high;
+                                if (rumble_low > 0) != (prev_low > 0)
+                                    || (rumble_high > 0) != (prev_high > 0)
+                                    || rumble_low.abs_diff(prev_low) >= 24
+                                    || rumble_high.abs_diff(prev_high) >= 24
+                                {
+                                    tracing::debug!(
+                                        low = rumble_low,
+                                        high = rumble_high,
+                                        "dualsense rumble update"
+                                    );
+                                }
                                 if rumble_low > 0 || rumble_high > 0 {
-                                    last_game_active_at = Some(Instant::now());
+                                    let now_hid = Instant::now();
+                                    last_game_active_at = Some(now_hid);
+                                    last_hid_output_at = Some(now_hid);
                                 }
                             }
                             if let Some(fx) = out.left_trigger {
-                                left_fx = decode_trigger_block(&fx);
+                                let decoded = decode_trigger_block(&fx);
+                                if decoded != left_fx {
+                                    tracing::debug!(
+                                        side = "L2",
+                                        opcode = fx[0],
+                                        raw = ?fx,
+                                        effect = ?decoded,
+                                        "dualsense trigger effect changed"
+                                    );
+                                }
+                                left_fx = decoded;
                                 if !matches!(left_fx, TriggerEffect::Off) {
-                                    last_game_active_at = Some(Instant::now());
+                                    let now_hid = Instant::now();
+                                    last_game_active_at = Some(now_hid);
+                                    last_hid_output_at = Some(now_hid);
                                 }
                             }
                             if let Some(fx) = out.right_trigger {
-                                right_fx = decode_trigger_block(&fx);
+                                let decoded = decode_trigger_block(&fx);
+                                if decoded != right_fx {
+                                    tracing::debug!(
+                                        side = "R2",
+                                        opcode = fx[0],
+                                        raw = ?fx,
+                                        effect = ?decoded,
+                                        "dualsense trigger effect changed"
+                                    );
+                                }
+                                right_fx = decoded;
                                 if !matches!(right_fx, TriggerEffect::Off) {
-                                    last_game_active_at = Some(Instant::now());
+                                    let now_hid = Instant::now();
+                                    last_game_active_at = Some(now_hid);
+                                    last_hid_output_at = Some(now_hid);
                                 }
                             }
                             if rgb_enabled
@@ -1418,14 +1630,9 @@ fn run_daemon(
                 let mut q = wave_queue
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let mut chosen = None;
-                while let Some((b, ts)) = q.pop_front() {
-                    if now.duration_since(ts) > Duration::from_millis(48) {
-                        stale_drops.fetch_add(1, Ordering::Release);
-                        continue;
-                    }
-                    chosen = Some(b);
-                    break;
+                let (chosen, dropped) = sensed_audio::feeder::pop_haptic_block(&mut q, now);
+                if dropped > 0 {
+                    stale_drops.fetch_add(dropped, Ordering::Release);
                 }
                 chosen
             };
@@ -1433,6 +1640,7 @@ fn run_daemon(
                 && (b.left.iter().any(|&s| s.abs() > 8) || b.right.iter().any(|&s| s.abs() > 8))
             {
                 last_game_active_at = Some(now);
+                last_pcm_haptics_at = Some(now);
             }
 
             let t_tuning = TriggerTuning {
@@ -1481,6 +1689,10 @@ fn run_daemon(
 
             if last_status_write.elapsed() >= Duration::from_secs(1) {
                 last_status_write = Instant::now();
+                if use_usbip {
+                    usbip_capture_alive =
+                        virtual_pad.as_ref().is_some_and(PadBackend::usbip_attached);
+                }
                 let mut snapshot = build_status_snapshot(SnapshotMetrics {
                     ctrl: ctrl.as_ref(),
                     active_slug,
@@ -1488,7 +1700,20 @@ fn run_daemon(
                     prof: active_prof,
                     inputs_sent,
                     outputs_received,
-                    audio: audio.as_ref(),
+                    audio_sink_ready: if use_usbip {
+                        include_audio
+                    } else {
+                        audio
+                            .as_ref()
+                            .is_some_and(|a| a.health.sink_ready.load(Ordering::Acquire))
+                    },
+                    audio_capture_alive: if use_usbip {
+                        usbip_capture_alive
+                    } else {
+                        audio
+                            .as_ref()
+                            .is_some_and(|a| a.health.capture_alive.load(Ordering::Acquire))
+                    },
                     overflow_drops: overflow_drops.load(Ordering::Acquire),
                     stale_drops: stale_drops.load(Ordering::Acquire),
                     auto_pcm_gain: res.auto_pcm_gain,
@@ -1496,6 +1721,8 @@ fn run_daemon(
                     rgb_enabled,
                     auto_switch_enabled,
                     tune_dirty: cached.tune_dirty,
+                    last_pcm_haptics_at,
+                    last_hid_output_at,
                 });
                 if let Ok(mut st) = ipc_state.try_lock() {
                     snapshot
@@ -1537,6 +1764,9 @@ fn run_daemon(
     let _ = ipc_worker.join();
     drop(evdev);
     drop(ctrl);
+    if let Some(port) = attached_vhci_port {
+        let _ = detach_local_usbip(port);
+    }
     drop(virtual_pad);
     drop(audio);
     let _ = fs::remove_file(&sock_path);
@@ -1580,9 +1810,11 @@ pub fn main() -> io::Result<()> {
             config,
             profile,
             no_grab,
+            usbip,
+            usbip_port,
         } => {
             let path = config.unwrap_or_else(default_config_path);
-            run_daemon(&path, profile, no_grab)
+            run_daemon(&path, profile, no_grab, usbip, usbip_port)
         }
         Commands::List => {
             let cands = discover_apex6_candidates();
@@ -1634,6 +1866,290 @@ pub fn main() -> io::Result<()> {
             println!("{}", send_ipc(&format!("rgb.set_max {max_writes}"))?);
             Ok(())
         }
+        Commands::Calibrate {
+            diagnose_only,
+            band_ms,
+            amp,
+        } => {
+            if !diagnose_only {
+                run_vcm_sweep(band_ms.clamp(200, 1200), f64::from(amp.clamp(16, 80)))?;
+                println!();
+            }
+            diagnose_dsp_telemetry();
+            Ok(())
+        }
+    }
+}
+
+fn measure_imu_band(
+    tx: &mut LinuxHidTransport,
+    freq_hz: Option<f64>,
+    duration_ms: u64,
+    amp: f64,
+    phase: &mut f64,
+) -> (f64, f64, f64) {
+    use sensed_hid::HidTransport;
+    use sensed_proto::flydigi_v3::{build_realtime_motor, parse_operator_motion};
+    let mut accel = Vec::<[f64; 3]>::new();
+    let mut gyro = Vec::<[f64; 3]>::new();
+    let mut buf = [0_u8; 64];
+    let start = Instant::now();
+    let mut next_frame = start;
+    let total = Duration::from_millis(duration_ms);
+    let settle = Duration::from_millis(70);
+
+    while start.elapsed() < total {
+        if Instant::now() >= next_frame {
+            next_frame += Duration::from_millis(4);
+            let mut frame = MotorFrame {
+                route: sensed_core::TriggerRoute::Both,
+                enable_trigger: false,
+                enable_grips: freq_hz.is_some(),
+                subframes: [sensed_core::MotorSubframe::default(); 8],
+            };
+            for sub in &mut frame.subframes {
+                let v = if let Some(f) = freq_hz {
+                    let s = (*phase).sin() * amp;
+                    *phase = (*phase + std::f64::consts::TAU * f / 2000.0)
+                        .rem_euclid(std::f64::consts::TAU);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        s.round().clamp(-112.0, 112.0) as i8
+                    }
+                } else {
+                    0
+                };
+                *sub = sensed_core::MotorSubframe {
+                    left_grip: v,
+                    right_grip: v,
+                    trigger: 0,
+                };
+            }
+            let _ = tx.write_report(&build_realtime_motor(&frame, false));
+        }
+        loop {
+            match tx.try_read_report(&mut buf) {
+                Ok(n) if n > 0 => {
+                    if let Some(m) = parse_operator_motion(&buf[..n])
+                        && start.elapsed() >= settle
+                    {
+                        accel.push([
+                            f64::from(m.accel_x),
+                            f64::from(m.accel_y),
+                            f64::from(m.accel_z),
+                        ]);
+                        gyro.push([
+                            f64::from(m.gyro_x),
+                            f64::from(m.gyro_y),
+                            f64::from(m.gyro_z),
+                        ]);
+                    }
+                }
+                _ => break,
+            }
+        }
+        std::thread::sleep(Duration::from_micros(400));
+    }
+    let rms_ac = |samples: &[[f64; 3]]| -> f64 {
+        let n = samples.len();
+        if n < 4 {
+            return 0.0;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let nf = n as f64;
+        let mut mean = [0.0_f64; 3];
+        for s in samples {
+            mean[0] += s[0];
+            mean[1] += s[1];
+            mean[2] += s[2];
+        }
+        mean[0] /= nf;
+        mean[1] /= nf;
+        mean[2] /= nf;
+        let sum_sq: f64 = samples
+            .iter()
+            .map(|s| {
+                let (dx, dy, dz) = (s[0] - mean[0], s[1] - mean[1], s[2] - mean[2]);
+                dx * dx + dy * dy + dz * dz
+            })
+            .sum();
+        (sum_sq / nf).sqrt()
+    };
+    let measured_secs = total.saturating_sub(settle).as_secs_f64();
+    #[allow(clippy::cast_precision_loss)]
+    let rate = if measured_secs > 0.0 {
+        (accel.len() as f64) / measured_secs
+    } else {
+        0.0
+    };
+    (rate, rms_ac(&accel), rms_ac(&gyro))
+}
+
+fn run_vcm_sweep(band_ms: u64, amp: f64) -> io::Result<()> {
+    use sensed_hid::HidTransport;
+    use sensed_proto::flydigi_v3::{
+        build_motor_disable, build_motor_enable, build_realtime_motor, build_set_raw_routing,
+    };
+    const SWEEP_HZ: &[f64] = &[
+        30.0, 40.0, 50.0, 55.0, 60.0, 65.0, 70.0, 75.0, 80.0, 85.0, 90.0, 100.0, 110.0, 125.0,
+        150.0, 185.0, 220.0, 280.0, 340.0, 400.0,
+    ];
+    let cands = discover_apex6_candidates();
+    let cand = cands
+        .first()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "No Flydigi APEX 6 Pro found"))?;
+    let mut tx = LinuxHidTransport::open(&cand.path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "Cannot open {} exclusively ({e}). Stop the daemon first:\n  systemctl --user stop sensed.service && sensed calibrate && systemctl --user start sensed.service",
+                cand.path.display()
+            ),
+        )
+    })?;
+
+    let _ = tx.write_report(&build_set_raw_routing(true));
+    std::thread::sleep(Duration::from_millis(20));
+    for pkt in build_motor_enable(true) {
+        let _ = tx.write_report(&pkt);
+    }
+    std::thread::sleep(Duration::from_millis(50));
+
+    let mut phase = 0.0_f64;
+    let (idle_rate, idle_a, idle_g) = measure_imu_band(&mut tx, None, 900, amp, &mut phase);
+    println!(
+        "=== VCM Grip Resonance Sweep ({}, amp={amp:.0}/127) ===",
+        cand.path.display()
+    );
+    println!(
+        "IMU idle: rate={idle_rate:.1} Hz (Nyquist={:.1} Hz)  accel_rms={idle_a:.1}  gyro_rms={idle_g:.1}",
+        idle_rate / 2.0
+    );
+    println!(
+        "Note: above Nyquist, tones reflect broadband RMS/aliased envelope; confirm upper bands by hand."
+    );
+    println!();
+    println!(
+        "{:>6} | {:>8} | {:>7} | {:>8}",
+        "Hz", "AccelRMS", "SNR_dB", "GyroRMS"
+    );
+    println!("{}", "-".repeat(38));
+
+    let zero = MotorFrame {
+        route: sensed_core::TriggerRoute::Both,
+        enable_trigger: false,
+        enable_grips: true,
+        subframes: [sensed_core::MotorSubframe::default(); 8],
+    };
+    let mut bands = Vec::with_capacity(SWEEP_HZ.len());
+    for &f in SWEEP_HZ {
+        let (_rate, a_rms, g_rms) = measure_imu_band(&mut tx, Some(f), band_ms, amp, &mut phase);
+        let snr = if idle_a > 0.1 && a_rms > 0.1 {
+            20.0 * (a_rms / idle_a).log10()
+        } else {
+            0.0
+        };
+        println!("{f:>6.0} | {a_rms:>8.1} | {snr:>7.1} | {g_rms:>8.1}");
+        bands.push((f, a_rms));
+        let _ = tx.write_report(&build_realtime_motor(&zero, false));
+        std::thread::sleep(Duration::from_millis(60));
+    }
+
+    let _ = tx.write_report(&build_realtime_motor(&zero, false));
+    for pkt in build_motor_disable() {
+        let _ = tx.write_report(&pkt);
+    }
+    let _ = tx.write_report(&build_set_raw_routing(false));
+
+    if let Some(rec) = sensed_dsp::eq::analyze_resonance_sweep(idle_a, &bands) {
+        println!();
+        println!(
+            "Detected primary resonance: f0={:.0} Hz (SNR={:.1} dB, +{:.1} dB over median)",
+            rec.peak_hz, rec.peak_snr_db, rec.excess_db
+        );
+        println!("Optional TOML snippet to tame booming resonance (under [haptics] or profile):");
+        println!("  vcm_eq_enabled = true");
+        println!("  vcm_eq_freq_hz = {:.1}", rec.peak_hz);
+        println!("  vcm_eq_gain_db = {:.1}", rec.recommended_gain_db);
+        println!("  vcm_eq_q = {:.1}", rec.recommended_q);
+    }
+    Ok(())
+}
+
+fn parse_kv_f64(line: &str, key: &str) -> Option<f64> {
+    let prefix = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&prefix)?.parse::<f64>().ok())
+}
+
+fn diagnose_dsp_telemetry() {
+    println!("=== Recent DSP Telemetry Summary (journalctl) ===");
+    let output = Command::new("journalctl")
+        .args(["--user", "-u", "sensed.service", "--no-pager", "-n", "400"])
+        .output();
+    let Ok(out) = output else {
+        println!("Could not invoke journalctl.");
+        return;
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines: Vec<&str> = text
+        .lines()
+        .filter(|l| l.contains("DSP telemetry summary"))
+        .collect();
+    if lines.is_empty() {
+        println!("No DSP telemetry summary lines found yet (logged on disconnect or shutdown).");
+        return;
+    }
+    let mut total_ticks = 0_u64;
+    let mut total_underruns = 0_u64;
+    let mut worst_gr = 0.0_f64;
+    let mut max_knee = 0.0_f64;
+    let mut agc_weighted = 0.0_f64;
+    for l in &lines {
+        let ticks = parse_kv_f64(l, "ticks").unwrap_or(0.0);
+        let und = parse_kv_f64(l, "underrun_ticks").unwrap_or(0.0);
+        let agc = parse_kv_f64(l, "avg_agc_gain").unwrap_or(1.0);
+        let gr = parse_kv_f64(l, "peak_gr_db").unwrap_or(0.0);
+        let knee = parse_kv_f64(l, "soft_knee_pct").unwrap_or(0.0);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            total_ticks += ticks.max(0.0) as u64;
+            total_underruns += und.max(0.0) as u64;
+        }
+        agc_weighted += agc * ticks;
+        worst_gr = worst_gr.min(gr);
+        max_knee = max_knee.max(knee);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let avg_agc = if total_ticks > 0 {
+        agc_weighted / (total_ticks as f64)
+    } else {
+        1.0
+    };
+    println!(
+        "sessions={}  ticks={total_ticks}  underrun_ticks={total_underruns}  avg_agc_gain={avg_agc:.2}  worst_gr_db={worst_gr:.2}  max_soft_knee_pct={max_knee:.2}%",
+        lines.len()
+    );
+    if total_underruns > 0 {
+        println!(
+            "- Tip: underruns detected; consider raising PipeWire quantum slightly (256 -> 512)."
+        );
+    } else {
+        println!("- Audio continuity: clean (0 underrun ticks).");
+    }
+    if max_knee > 5.0 || worst_gr < -3.0 {
+        println!(
+            "- Headroom: limiter working hard; try lowering pcm_scale (0.85) or rms_target (55)."
+        );
+    } else {
+        println!("- Headroom: healthy (peak GR {worst_gr:.2} dB, soft knee {max_knee:.2}%).");
+    }
+    if avg_agc > 1.8 {
+        println!(
+            "- Input level: quiet game audio (avg AGC {avg_agc:.2}x); safe to raise pcm_scale to 1.25."
+        );
+    } else {
+        println!("- Input level: balanced (avg AGC {avg_agc:.2}x).");
     }
 }
 
@@ -1854,7 +2370,8 @@ mod tests {
             prof: &prof,
             inputs_sent: 10,
             outputs_received: 5,
-            audio: None,
+            audio_sink_ready: false,
+            audio_capture_alive: false,
             overflow_drops: 0,
             stale_drops: 0,
             auto_pcm_gain: 1.0,
@@ -1862,6 +2379,8 @@ mod tests {
             rgb_enabled: true,
             auto_switch_enabled: true,
             tune_dirty: false,
+            last_pcm_haptics_at: None,
+            last_hid_output_at: None,
         });
         write_status_atomic(&status_path, &snap);
 

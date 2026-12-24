@@ -21,6 +21,20 @@ pub const INLINE_PROFILE_LIMIT: usize = 6;
 /// Build-time crate version shown in the menu footer.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Compact label for the `Auto` profile radio (`"Auto"` or `"Auto (Action Shooter)"`).
+#[must_use]
+pub fn format_auto_profile_label(status: Option<&DaemonStatus>) -> String {
+    if let Some(st) = status
+        && st.profile_source != "manual"
+        && !st.active_profile.is_empty()
+        && st.active_profile != "default"
+    {
+        format!("Auto ({})", humanize_profile_name(&st.active_profile))
+    } else {
+        "Auto".to_owned()
+    }
+}
+
 /// Compact label for the collapsed Profile submenu (`"Profile"` or `"Profile (Action Shooter)"`).
 #[must_use]
 pub fn format_profile_submenu_label(status: Option<&DaemonStatus>) -> String {
@@ -67,6 +81,12 @@ pub struct DaemonStatus {
     pub audio_sink_ready: bool,
     #[serde(default)]
     pub audio_capture_alive: bool,
+    #[serde(default)]
+    pub audio_channels: u8,
+    #[serde(default)]
+    pub audio_haptics_active: bool,
+    #[serde(default)]
+    pub audio_mode: String,
     #[serde(default)]
     pub rgb_state: String,
     #[serde(default)]
@@ -282,13 +302,18 @@ pub fn format_subtitle(status: Option<&DaemonStatus>) -> String {
         } else {
             "Wireless"
         };
-        return match (st.charging_state.as_deref(), st.battery_percent) {
+        let base = match (st.charging_state.as_deref(), st.battery_percent) {
             (Some("full"), _) => format!("{conn} · Full"),
             (Some("charging"), Some(p)) => format!("{conn} · Charging · {p}%"),
             (Some("charging"), None) => format!("{conn} · Charging"),
             (_, Some(p)) if p <= 20 => format!("{conn} · {p}% · Low"),
             (_, Some(p)) => format!("{conn} · {p}%"),
             (_, None) => conn.to_owned(),
+        };
+        return match st.audio_mode.as_str() {
+            "hd_4ch" => format!("{base} · 4ch HD"),
+            "hid_only" => format!("{base} · HID"),
+            _ => base,
         };
     }
     if let Some(u) = st.unsupported_devices.first() {
@@ -363,6 +388,27 @@ mod tests {
         };
         assert_eq!(format_header(Some(&running)), "APEX 6 Pro");
         assert_eq!(format_subtitle(Some(&running)), "Wireless · 80%");
+        assert_eq!(
+            format_auto_profile_label(Some(&running)),
+            "Auto (Action Shooter)"
+        );
+        assert_eq!(
+            format_subtitle(Some(&DaemonStatus {
+                audio_mode: "hd_4ch".to_owned(),
+                audio_channels: 4,
+                audio_haptics_active: true,
+                ..running.clone()
+            })),
+            "Wireless · 80% · 4ch HD"
+        );
+        assert_eq!(
+            format_subtitle(Some(&DaemonStatus {
+                audio_mode: "hid_only".to_owned(),
+                audio_channels: 4,
+                ..running.clone()
+            })),
+            "Wireless · 80% · HID"
+        );
         assert_eq!(humanize_profile_name("action-shooter"), "Action Shooter");
         assert_eq!(format_about_label(), format!("sensed {APP_VERSION}"));
 

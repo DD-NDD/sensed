@@ -8,9 +8,10 @@
 
 use crate::icon::render_icon_pixmap_set;
 use crate::ipc::{
-    INLINE_PROFILE_LIMIT, PolledState, format_footer_label, format_header,
-    format_profile_submenu_label, format_subtitle, format_tooltip, humanize_profile_name,
-    poll_state, run_systemctl, send_ipc, short_model_name, start_sensed_guarded,
+    INLINE_PROFILE_LIMIT, PolledState, format_auto_profile_label, format_footer_label,
+    format_header, format_profile_submenu_label, format_subtitle, format_tooltip,
+    humanize_profile_name, poll_state, run_systemctl, send_ipc, short_model_name,
+    start_sensed_guarded,
 };
 use crate::update::{
     CHECK_INTERVAL, INITIAL_CHECK_DELAY, UpdateInfo, check_latest_release, open_release_page,
@@ -219,9 +220,10 @@ fn build_profile_items(shared: &mut SharedTray) -> Vec<MenuItem> {
     let st_opt = shared.polled.status.as_ref();
     let ipc_up = st_opt.is_some();
     let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
+    let auto_label = format_auto_profile_label(st_opt);
     let mut list = vec![item_radio(
         ID_PROFILE_AUTO,
-        "Auto",
+        auto_label,
         ipc_up && !is_manual,
         ipc_up,
     )];

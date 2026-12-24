@@ -182,8 +182,9 @@ if (`$raw) {
         `$paths = `$paths | Select-Object -Unique
         `$isApex = (`$name -match 'Flydigi APEX 6') -or (`$paths | Where-Object { `$_ -match 'VID_37D7&PID_2502' })
         `$isDualSense = (`$name -match 'DualSense') -or (`$paths | Where-Object { `$_ -match 'VID_054C&PID_0CE6' })
-        if (`$isApex) {
+        if (`$isApex -and -not `$isDualSense) {
           foreach (`$p in `$paths) {
+            if (`$p -match 'VID_054C') { continue }
             & `$cli --dev-hide "`$p" | Out-Null
             if (`$LASTEXITCODE -ne 0) { `$rc = `$LASTEXITCODE } else { `$hidCount++ }
           }

@@ -366,7 +366,7 @@ fn append_profile_radios(target: *mut c_void, first_pos: u32, snapshot: &PolledS
     let ipc_up = st_opt.is_some();
     let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
     let gray_if_down = if ipc_up { 0 } else { MF_GRAYED };
-    let auto_lbl = to_wide("Auto");
+    let auto_lbl = to_wide(&crate::ipc::format_auto_profile_label(st_opt));
     let mut checked_pos = first_pos;
     unsafe {
         let _ = AppendMenuW(

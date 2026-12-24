@@ -28,9 +28,36 @@ enables and starts `sensed.service` and `sensed-tray.service`.
   sensed-run --profile <slug> -- %command%
   ```
 - Live IPC controls:
-  - `sensed status`
+  - `sensed status` (includes `audio_channels`, `audio_haptics_active`, `audio_mode`: `hd_4ch` | `hid_only` | `idle` | `off`)
   - `sensed profile list | set <slug> | clear | reload`
   - `sensed rgb --max-writes <n>` (`0` = unlimited)
+  - `sensed calibrate --diagnose-only` (summarizes recent DSP telemetry from `journalctl`)
+  - `sensed calibrate` (runs a hardware IMU VCM resonance sweep while `sensed.service` is stopped)
+
+## Optional: Composite USB/IP Mode (`--usbip`) for True 4ch HD Haptics under Wine/Proton
+By default `sensed` uses `/dev/uhid` plus a separate PipeWire 4ch null sink (zero root setup).
+Some Wine/Proton games only stream 4-channel DualSense HD Audio Haptics when HID and USB Audio
+share one composite USB device (`054c:0ce6`).
+
+1. Install `usbip`, load `vhci-hcd`, and grant user `hidraw` access to the virtual DualSense (once):
+   ```bash
+   sudo dnf install -y usbip
+   sudo modprobe vhci-hcd
+   echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", MODE="0660", TAG+="uaccess"' | \
+     sudo tee /etc/udev/rules.d/71-sensed-dualsense.rules
+   sudo udevadm control --reload-rules && sudo udevadm trigger -s hidraw
+   ```
+2. Stop the default service and launch `--usbip`, then attach from a second terminal:
+   ```bash
+   systemctl --user stop sensed.service
+   sensed daemon --usbip --config ~/.config/sensed/config.toml
+   ```
+   ```bash
+   sudo usbip attach -r 127.0.0.1 -b 1-1
+   ```
+3. `sensed` paces USB/IP isochronous OUT completions to real-time `48 kHz` (`384 B/ms`) so `vhci-hcd`
+   delivers zero-loss 4-channel HD Haptics. Stop with `Ctrl+C` and run `systemctl --user start sensed.service`
+   to return to default `/dev/uhid` mode.
 
 ## Game Audio Tip
 - If a game defaults to routing phone calls, GPS, or police radio to the

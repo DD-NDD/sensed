@@ -178,18 +178,18 @@ impl TriggerRenderer {
 
     fn emit_burst(&mut self, out: &mut [i8; 16]) {
         let total = f64::from(self.burst_total.max(1));
-        let body_step = TWO_PI * 115.0 / 2000.0;
+        let body_step = TWO_PI * 95.0 / 2000.0;
         let click_step = TWO_PI * 215.0 / 2000.0;
         for sample in out {
             if self.burst_remaining == 0 {
                 break;
             }
             let elapsed = total - f64::from(self.burst_remaining);
-            // Dual-layer transient: crisp 215 Hz mechanical click (first 3 ms) + 115 Hz body decay.
-            let body_env = (-elapsed / 11.0).exp();
-            let click_env = (-elapsed / 3.0).exp();
+            // Dual-layer recoil transient: crisp 215 Hz mechanical click + 95 Hz body kick.
+            let body_env = (-elapsed / 20.0).exp();
+            let click_env = (-elapsed / 4.5).exp();
             let raw =
-                self.phase.sin() * 0.78 * body_env + self.phase_click.sin() * 0.58 * click_env;
+                self.phase.sin() * 0.90 * body_env + self.phase_click.sin() * 0.62 * click_env;
             let scaled = (raw * self.burst_amp).clamp(-127.0, 127.0);
             #[allow(clippy::cast_possible_truncation)]
             {
@@ -280,12 +280,12 @@ impl TriggerRenderer {
             } => {
                 if !kind_changed && self.prev_zone < start_zone && zone >= start_zone {
                     let delta = zone.abs_diff(self.prev_zone).clamp(1, 5);
-                    let vel_scale = 0.72 + 0.11 * f64::from(delta - 1);
+                    let vel_scale = 0.84 + 0.08 * f64::from(delta - 1);
                     let base = (45.0 + 18.0 * f64::from(strength.min(8))).min(127.0);
                     let scaled = (base * snap_scale).min(127.0);
                     self.burst_amp = (scaled * vel_scale).min(127.0);
-                    self.burst_remaining = 26;
-                    self.burst_total = 26;
+                    self.burst_remaining = 44;
+                    self.burst_total = 44;
                     self.phase = 0.0;
                     self.phase_click = 0.0;
                 }
@@ -301,11 +301,52 @@ impl TriggerRenderer {
                 frequency_hz,
             } => {
                 if zone >= start_zone && strength > 0 && frequency_hz > 0 {
-                    let amp = (14.0 * f64::from(strength.min(8))).min(112.0);
-                    self.emit_sine(&mut out, f64::from(frequency_hz), amp);
-                    produced_active = amp > 0.0;
+                    let s = f64::from(strength.min(8));
+                    let f = f64::from(frequency_hz);
+                    if frequency_hz < 55 {
+                        is_burst = true;
+                        // Sub-55 Hz (e.g. 18 Hz machine-gun fire) is below a VCM trigger's
+                        // resonant floor; modulate a crisp 95/215 Hz recoil kick at the fire rate.
+                        let amp = ((52.0 + 10.0 * s) * deep_scale).min(120.0);
+                        let rate_step = f.max(1.0) / 2000.0;
+                        let body_step = TWO_PI * 95.0 / 2000.0;
+                        let click_step = TWO_PI * 215.0 / 2000.0;
+                        for sample in &mut out {
+                            let body_env = (-self.cycle_phase * 7.5).exp();
+                            let click_env = (-self.cycle_phase * 22.0).exp();
+                            let raw = self.phase.sin() * 0.85 * body_env
+                                + self.phase_click.sin() * 0.55 * click_env;
+                            let scaled = (raw * amp).clamp(-127.0, 127.0);
+                            #[allow(clippy::cast_possible_truncation)]
+                            {
+                                *sample = scaled.round() as i8;
+                            }
+                            self.last_sample = scaled;
+                            self.phase += body_step;
+                            while self.phase >= TWO_PI {
+                                self.phase -= TWO_PI;
+                            }
+                            self.phase_click += click_step;
+                            while self.phase_click >= TWO_PI {
+                                self.phase_click -= TWO_PI;
+                            }
+                            self.cycle_phase += rate_step;
+                            while self.cycle_phase >= 1.0 {
+                                self.cycle_phase -= 1.0;
+                                // Re-align carrier phase on each shot pulse for identical crispness.
+                                self.phase = 0.0;
+                                self.phase_click = 0.0;
+                            }
+                        }
+                    } else {
+                        let amp = (14.0 * s).min(112.0);
+                        self.emit_sine(&mut out, f, amp);
+                    }
+                    produced_active = true;
                 } else {
                     self.phase = 0.0;
+                    self.phase_click = 0.0;
+                    self.cycle_phase = 0.0;
                 }
             }
             TriggerEffect::Bow {
@@ -317,12 +358,12 @@ impl TriggerRenderer {
                 // Snap-back impulse when releasing across the bow draw zone (skip first tick after mode switch).
                 if !kind_changed && self.prev_zone >= end_zone && zone < end_zone {
                     let delta = zone.abs_diff(self.prev_zone).clamp(1, 5);
-                    let vel_scale = 0.74 + 0.10 * f64::from(delta - 1);
+                    let vel_scale = 0.84 + 0.08 * f64::from(delta - 1);
                     let base = (40.0 + 14.0 * f64::from(snap_force.min(8))).min(127.0);
                     let scaled = (base * snap_scale).min(127.0);
                     self.burst_amp = (scaled * vel_scale).min(127.0);
-                    self.burst_remaining = 22;
-                    self.burst_total = 22;
+                    self.burst_remaining = 32;
+                    self.burst_total = 32;
                     self.phase = 0.0;
                     self.phase_click = 0.0;
                 }
@@ -888,5 +929,33 @@ mod tests {
             exit_b[0]
         );
         assert_eq!(exit_b[4], 0);
+    }
+
+    #[test]
+    fn low_freq_vibration_synthesizes_pulsed_vcm_kicks() {
+        let mut r = TriggerRenderer::default();
+        let fx = TriggerEffect::Vibration {
+            start_zone: 0,
+            strength: 4,
+            frequency_hz: 18,
+        };
+        let (first, burst) = r.render(fx, 180, TriggerTuning::default());
+        assert!(burst);
+        let peak = first.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+        assert!(
+            peak >= 70,
+            "expected strong pulsed VCM kick for 18 Hz MG trigger, got {peak}"
+        );
+        // After ~45 ms (block 6), decay drops well below initial peak before the next 18 Hz pulse.
+        let mut quietest = peak;
+        for _ in 0..6 {
+            let (blk, _) = r.render(fx, 180, TriggerTuning::default());
+            let p = blk.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            quietest = quietest.min(p);
+        }
+        assert!(
+            quietest < peak / 2,
+            "expected clear pulsing modulation at 18 Hz: peak={peak}, trough={quietest}"
+        );
     }
 }
