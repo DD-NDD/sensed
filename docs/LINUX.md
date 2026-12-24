@@ -32,6 +32,12 @@ enables and starts `sensed.service` and `sensed-tray.service`.
   - `sensed profile list | set <slug> | clear | reload`
   - `sensed rgb --max-writes <n>` (`0` = unlimited)
 
+## Game Audio Tip
+- If a game defaults to routing phone calls, GPS, or police radio to the
+  DualSense built-in speaker (`FL`/`FR`), set **Controller speaker → Main output**
+  in the game settings (APEX 6 Pro has no built-in speaker; `sensed` consumes
+  `RL`/`RR` for haptics).
+
 ## Release Packaging
 Pushing a `v*` tag (e.g. `git tag v0.1.0 && git push origin v0.1.0`) triggers
 `.github/workflows/release.yml` to build and publish

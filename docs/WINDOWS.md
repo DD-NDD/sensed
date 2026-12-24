@@ -36,14 +36,23 @@ Because Windows has no built-in `/dev/uhid`, `sensed` hosts a clean-room
    - Checks and auto-installs **`usbip-win2`** (required signed virtual USB
      DualSense driver) and **`HidHide`** (recommended to prevent double input)
      via `winget` — with direct GitHub Releases fallback if `winget` is missing.
+   - Automatically configures **`HidHide`** via `HidHideCLI.exe` (whitelists
+     `sensed.exe`, hides only `Flydigi APEX 6`, keeps virtual `DualSense`
+     visible, and enables device hiding — asks UAC once if not elevated).
    - Adds a Startup shortcut and launches `sensed-tray.exe`.
-3. *(If a new driver was installed, reboot once if Windows prompts.)*
+3. *(If a new driver was installed, reboot once if Windows prompts. Unplug/replug
+   your controller once so HidHide rules take effect.)*
 4. Click the **`sensed`** icon in the system tray (bottom-right) and choose
    **Start**.
+5. **In-game tip:** If a game routes phone calls / GPS / radio to the DualSense
+   controller speaker, set **Controller speaker → Main output** (since APEX 6 Pro
+   has no built-in speaker). Keep the Windows playback volume for **DualSense
+   Wireless Controller** at **100%** (sensed now reports `0 dB` unmuted by default).
 
 ### Optional Installer Flags
 ```powershell
 .\scripts\install-windows.ps1 -SkipHidHide         # Skip HidHide
+.\scripts\install-windows.ps1 -SkipHidHideConfig   # Skip auto HidHideCLI setup
 .\scripts\install-windows.ps1 -SkipDrivers         # Binaries only
 .\scripts\install-windows.ps1 -NoStartupShortcut   # Do not auto-start on login
 .\scripts\install-windows.ps1 -NoLaunch            # Do not launch tray immediately

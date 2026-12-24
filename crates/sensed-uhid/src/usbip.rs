@@ -81,6 +81,12 @@ const HID_REQ_SET_REPORT: u8 = 0x09;
 const HID_REQ_SET_IDLE: u8 = 0x0A;
 const HID_REQ_SET_PROTOCOL: u8 = 0x0B;
 
+const UAC_SET_CUR: u8 = 0x01;
+const UAC_GET_CUR: u8 = 0x81;
+const UAC_GET_MIN: u8 = 0x82;
+const UAC_GET_MAX: u8 = 0x83;
+const UAC_GET_RES: u8 = 0x84;
+
 /// Builds the 18-byte USB 2.0 Full-Speed Device Descriptor for `DualSense` (`0x054C:0x0CE6`).
 #[must_use]
 pub fn build_device_descriptor() -> [u8; 18] {
@@ -383,6 +389,8 @@ struct SharedUsbipState {
     include_audio: bool,
     config_value: u8,
     audio_alt: u8,
+    audio_muted: bool,
+    audio_volume: i16,
     hid_idle: u8,
     hid_protocol: u8,
     attached: bool,
@@ -532,9 +540,30 @@ impl SharedUsbipState {
                     _ => return (ERR_EPIPE, Vec::new()),
                 }
             }
-            // Audio control GET_CUR/MIN/MAX/RES or SET_CUR -> neutral ack prevents Windows stalls.
+            // UAC 1.0 Audio Feature Unit (Mute = 0x01, Volume = 0x02).
+            // Defaults to unmuted + full 0 dB (0x0000) so Windows never attenuates USB haptics.
+            let cs = (w_value >> 8) as u8;
             if is_in {
-                return (0, vec![0_u8; max_len.min(2)]);
+                let data: Vec<u8> = match (cs, b_request) {
+                    (0x01, UAC_GET_CUR) => vec![u8::from(self.audio_muted)],
+                    (0x02, UAC_GET_CUR) => self.audio_volume.to_le_bytes().to_vec(),
+                    (0x02, UAC_GET_MIN) => (-12_800_i16).to_le_bytes().to_vec(), // -50 dB
+                    (0x02, UAC_GET_MAX) => 0_i16.to_le_bytes().to_vec(),         // 0 dB (100%)
+                    (0x02, UAC_GET_RES) => 256_i16.to_le_bytes().to_vec(),       // 1 dB step
+                    _ => vec![0_u8; max_len.min(2)],
+                };
+                let n = data.len().min(max_len);
+                return (0, data[..n].to_vec());
+            }
+            if b_request == UAC_SET_CUR {
+                match cs {
+                    0x01 if !out_data.is_empty() => self.audio_muted = out_data[0] != 0,
+                    0x02 if out_data.len() >= 2 => {
+                        self.audio_volume =
+                            i16::from_le_bytes([out_data[0], out_data[1]]).clamp(-12_800, 0);
+                    }
+                    _ => {}
+                }
             }
             return (0, Vec::new());
         }
@@ -962,6 +991,8 @@ impl UsbipBackend {
             include_audio,
             config_value: 0,
             audio_alt: 0,
+            audio_muted: false,
+            audio_volume: 0, // 0 dB = 100%
             hid_idle: 0,
             hid_protocol: 1,
             attached: false,
@@ -1167,6 +1198,55 @@ mod tests {
         let s2 = build_string_descriptor(2, "02:53:45:4e:53:01").expect("product");
         assert_eq!(s2[1], USB_DESC_STRING);
         assert_eq!(usize::from(s2[0]), s2.len());
+    }
+
+    #[test]
+    fn uac1_feature_unit_reports_unmuted_zero_db_default() {
+        let mut st = SharedUsbipState {
+            report_desc: HID_REPORT_DESCRIPTOR.to_vec(),
+            mac: [0x02, 0x53, 0x45, 0x4E, 0x53, 0x01],
+            serial: "02:53:45:4e:53:01".to_owned(),
+            include_audio: true,
+            config_value: 1,
+            audio_alt: 0,
+            audio_muted: false,
+            audio_volume: 0,
+            hid_idle: 0,
+            hid_protocol: 1,
+            attached: true,
+            input_queue: VecDeque::new(),
+            pending_in: VecDeque::new(),
+            events: VecDeque::new(),
+            audio_sink: None,
+        };
+        // GET_CUR Mute (cs=1, bRequest=0x81) on audio interface 0
+        assert_eq!(
+            st.handle_control_transfer([0xA1, 0x81, 0x00, 0x01, 0x00, 0x02, 1, 0], &[], 1),
+            (0, vec![0])
+        );
+        // GET_CUR / GET_MAX Volume (cs=2) -> 0 dB (0x0000)
+        assert_eq!(
+            st.handle_control_transfer([0xA1, 0x81, 0x00, 0x02, 0x00, 0x02, 2, 0], &[], 2),
+            (0, 0_i16.to_le_bytes().to_vec())
+        );
+        assert_eq!(
+            st.handle_control_transfer([0xA1, 0x83, 0x00, 0x02, 0x00, 0x02, 2, 0], &[], 2),
+            (0, 0_i16.to_le_bytes().to_vec())
+        );
+        // GET_MIN Volume -> -50 dB (-12800)
+        assert_eq!(
+            st.handle_control_transfer([0xA1, 0x82, 0x00, 0x02, 0x00, 0x02, 2, 0], &[], 2),
+            (0, (-12_800_i16).to_le_bytes().to_vec())
+        );
+        // SET_CUR Mute = 1, then GET_CUR reflects it
+        assert_eq!(
+            st.handle_control_transfer([0x21, 0x01, 0x00, 0x01, 0x00, 0x02, 1, 0], &[1], 0),
+            (0, Vec::new())
+        );
+        assert_eq!(
+            st.handle_control_transfer([0xA1, 0x81, 0x00, 0x01, 0x00, 0x02, 1, 0], &[], 1),
+            (0, vec![1])
+        );
     }
 
     #[test]
