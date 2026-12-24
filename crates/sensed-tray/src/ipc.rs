@@ -203,6 +203,9 @@ pub fn short_model_name(model: &str) -> &str {
         .map_or(trimmed, |(prefix, _)| prefix.trim())
 }
 
+/// Build-time crate version displayed in tray tooltips and menu headers.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// Formats a compact gamer-friendly header line (`APEX 6 Pro · Wireless · 80%`).
 #[must_use]
 pub fn format_header(status: Option<&DaemonStatus>) -> String {
@@ -237,17 +240,24 @@ pub fn format_header(status: Option<&DaemonStatus>) -> String {
     }
 }
 
+/// Formats the menu header line with version (`APEX 6 Pro · Wireless · 80% · v0.2.2`).
+#[must_use]
+pub fn format_menu_header(status: Option<&DaemonStatus>) -> String {
+    format!("{} · v{APP_VERSION}", format_header(status))
+}
+
 /// Builds a short 2-line tooltip `(title, body)`.
 #[must_use]
 pub fn format_tooltip(state: &PolledState) -> (String, String) {
     let title = format_header(state.status.as_ref());
-    let body = match state.status.as_ref() {
+    let detail = match state.status.as_ref() {
         Some(st) if st.phase == "running" => {
             format!("Profile: {} ({})", st.active_profile, st.profile_source)
         }
         Some(_) => "Connect or wake controller".to_owned(),
         None => "Click to start sensed".to_owned(),
     };
+    let body = format!("{detail} · sensed v{APP_VERSION}");
     (title, body)
 }
 
@@ -306,5 +316,11 @@ mod tests {
             format_header(Some(&degraded)),
             "Flydigi APEX 6 Pro · Audio Issue"
         );
+        assert!(format_menu_header(Some(&degraded)).contains(APP_VERSION));
+        let (_, body) = format_tooltip(&PolledState {
+            status: Some(degraded),
+            ..PolledState::default()
+        });
+        assert!(body.contains(APP_VERSION));
     }
 }

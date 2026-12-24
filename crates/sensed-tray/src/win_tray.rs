@@ -6,7 +6,9 @@
 #![allow(unsafe_code)]
 
 use crate::icon::{IconVisualState, render_icon_size};
-use crate::ipc::{DaemonStatus, PolledState, derive_icon_state, format_header, format_tooltip};
+use crate::ipc::{
+    DaemonStatus, PolledState, derive_icon_state, format_menu_header, format_tooltip,
+};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::os::windows::process::CommandExt;
@@ -254,7 +256,7 @@ fn show_context_menu(hwnd: HWND) {
         return;
     }
 
-    let hdr = to_wide(&format_header(st_opt));
+    let hdr = to_wide(&format_menu_header(st_opt));
     unsafe {
         let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_HEADER, hdr.as_ptr());
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());

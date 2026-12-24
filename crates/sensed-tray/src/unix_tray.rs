@@ -5,7 +5,7 @@
 
 use crate::icon::render_icon_pixmap_set;
 use crate::ipc::{
-    PolledState, format_header, format_tooltip, poll_state, run_systemctl, send_ipc,
+    PolledState, format_menu_header, format_tooltip, poll_state, run_systemctl, send_ipc,
     short_model_name, start_sensed_guarded,
 };
 use std::collections::{HashMap, HashSet};
@@ -133,7 +133,7 @@ fn build_items(shared: &mut SharedTray) -> Vec<MenuItem> {
     let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
 
     let mut items = vec![
-        item_label(ID_HEADER, format_header(st_opt), false),
+        item_label(ID_HEADER, format_menu_header(st_opt), false),
         item_sep(ID_SEP_1),
         item_radio(ID_PROFILE_AUTO, "Auto", ipc_up && !is_manual, ipc_up),
     ];
