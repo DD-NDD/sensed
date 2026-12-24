@@ -5,8 +5,8 @@
 
 use crate::icon::render_icon_pixmap_set;
 use crate::ipc::{
-    PolledState, format_menu_header, format_tooltip, poll_state, run_systemctl, send_ipc,
-    short_model_name, start_sensed_guarded,
+    PolledState, format_about_label, format_header, format_subtitle, format_tooltip,
+    menu_status_icons, poll_state, run_systemctl, send_ipc, short_model_name, start_sensed_guarded,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -20,6 +20,7 @@ const MENU_PATH: &str = "/MenuBar";
 const ITEM_PATH: &str = "/StatusNotifierItem";
 
 const ID_HEADER: i32 = 1;
+const ID_SUBTITLE: i32 = 6;
 const ID_SEP_1: i32 = 2;
 const ID_PROFILE_AUTO: i32 = 10;
 const ID_SEP_2: i32 = 3;
@@ -29,6 +30,7 @@ const ID_START: i32 = 30;
 const ID_RESTART: i32 = 31;
 const ID_STOP: i32 = 32;
 const ID_SEP_4: i32 = 5;
+const ID_ABOUT: i32 = 41;
 const ID_QUIT: i32 = 40;
 
 type MenuItem = (i32, HashMap<String, OwnedValue>, Vec<OwnedValue>);
@@ -87,9 +89,17 @@ fn ov_i32(n: i32) -> OwnedValue {
     Value::from(n).try_into().expect("i32")
 }
 
-fn item_label(id: i32, label: impl Into<String>, enabled: bool) -> MenuItem {
+fn item_label_icon(
+    id: i32,
+    label: impl Into<String>,
+    icon_name: Option<&str>,
+    enabled: bool,
+) -> MenuItem {
     let mut props = HashMap::new();
     props.insert("label".to_owned(), ov_str(label));
+    if let Some(icon) = icon_name {
+        props.insert("icon-name".to_owned(), ov_str(icon));
+    }
     props.insert("enabled".to_owned(), ov_bool(enabled));
     (id, props, Vec::new())
 }
@@ -132,11 +142,23 @@ fn build_items(shared: &mut SharedTray) -> Vec<MenuItem> {
     let connected = st_opt.is_some_and(|s| s.phase == "running");
     let is_manual = st_opt.is_some_and(|s| s.profile_source == "manual");
 
-    let mut items = vec![
-        item_label(ID_HEADER, format_menu_header(st_opt), false),
-        item_sep(ID_SEP_1),
-        item_radio(ID_PROFILE_AUTO, "Auto", ipc_up && !is_manual, ipc_up),
-    ];
+    let (hdr_icon, sub_icon) = menu_status_icons(st_opt);
+    let mut items = vec![item_label_icon(
+        ID_HEADER,
+        format_header(st_opt),
+        Some(hdr_icon),
+        false,
+    )];
+    if let Some(sub) = format_subtitle(st_opt) {
+        items.push(item_label_icon(ID_SUBTITLE, sub, sub_icon, false));
+    }
+    items.push(item_sep(ID_SEP_1));
+    items.push(item_radio(
+        ID_PROFILE_AUTO,
+        "Auto",
+        ipc_up && !is_manual,
+        ipc_up,
+    ));
 
     for slug in &polled.profiles {
         let id = shared.ids.id_for(&format!("profile:{slug}"));
@@ -145,18 +167,49 @@ fn build_items(shared: &mut SharedTray) -> Vec<MenuItem> {
     }
 
     items.push(item_sep(ID_SEP_2));
-    items.push(item_label(ID_TEST_VIBRATE, "Test Vibration", connected));
+    items.push(item_label_icon(
+        ID_TEST_VIBRATE,
+        "Test Vibration",
+        Some("audio-volume-high"),
+        connected,
+    ));
     items.push(item_sep(ID_SEP_3));
 
     if ipc_up {
-        items.push(item_label(ID_RESTART, "Restart", true));
-        items.push(item_label(ID_STOP, "Stop", true));
+        items.push(item_label_icon(
+            ID_RESTART,
+            "Restart",
+            Some("view-refresh"),
+            true,
+        ));
+        items.push(item_label_icon(
+            ID_STOP,
+            "Stop",
+            Some("media-playback-stop"),
+            true,
+        ));
     } else {
-        items.push(item_label(ID_START, "Start", true));
+        items.push(item_label_icon(
+            ID_START,
+            "Start",
+            Some("media-playback-start"),
+            true,
+        ));
     }
 
     items.push(item_sep(ID_SEP_4));
-    items.push(item_label(ID_QUIT, "Quit", true));
+    items.push(item_label_icon(
+        ID_ABOUT,
+        format_about_label(),
+        Some("help-about"),
+        false,
+    ));
+    items.push(item_label_icon(
+        ID_QUIT,
+        "Quit",
+        Some("application-exit"),
+        true,
+    ));
     items
 }
 
@@ -716,6 +769,6 @@ mod tests {
                 .iter()
                 .all(|(_, props, ch)| { ch.is_empty() && !props.contains_key("children-display") })
         );
-        assert!(items.len() <= 12);
+        assert!(items.len() <= 14);
     }
 }

@@ -7,7 +7,8 @@
 
 use crate::icon::{IconVisualState, render_icon_size};
 use crate::ipc::{
-    DaemonStatus, PolledState, derive_icon_state, format_menu_header, format_tooltip,
+    DaemonStatus, PolledState, derive_icon_state, format_about_label, format_subtitle,
+    format_symbol_header, format_tooltip,
 };
 use std::cell::RefCell;
 use std::ffi::c_void;
@@ -42,12 +43,14 @@ const TIMER_POLL_ID: usize = 1;
 const TRAY_ICON_ID: u32 = 1;
 
 const ID_HEADER: usize = 1;
+const ID_SUBTITLE: usize = 2;
 const ID_PROFILE_AUTO: usize = 10;
 const ID_TEST_VIBRATE: usize = 20;
 const ID_START: usize = 30;
 const ID_RESTART: usize = 31;
 const ID_STOP: usize = 32;
 const ID_QUIT: usize = 40;
+const ID_ABOUT: usize = 41;
 const ID_PROFILE_BASE: usize = 1000;
 
 struct TrayApp {
@@ -244,6 +247,18 @@ fn restart_daemon() {
     spawn_daemon();
 }
 
+fn append_header_rows(menu: *mut c_void, st_opt: Option<&DaemonStatus>) {
+    let hdr = to_wide(&format_symbol_header(st_opt));
+    unsafe {
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_HEADER, hdr.as_ptr());
+        if let Some(sub) = format_subtitle(st_opt) {
+            let sub_w = to_wide(&sub);
+            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_SUBTITLE, sub_w.as_ptr());
+        }
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    }
+}
+
 fn show_context_menu(hwnd: HWND) {
     let snapshot = APP.with(|cell| cell.borrow().polled.clone());
     let st_opt = snapshot.status.as_ref();
@@ -256,11 +271,8 @@ fn show_context_menu(hwnd: HWND) {
         return;
     }
 
-    let hdr = to_wide(&format_menu_header(st_opt));
+    append_header_rows(menu, st_opt);
     unsafe {
-        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_HEADER, hdr.as_ptr());
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
-
         let auto_lbl = to_wide("Auto");
         let auto_flags = MF_STRING
             | if ipc_up && !is_manual { MF_CHECKED } else { 0 }
@@ -295,6 +307,8 @@ fn show_context_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_STRING, ID_START, st_lbl.as_ptr());
         }
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        let a_lbl = to_wide(&format_about_label());
+        let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, ID_ABOUT, a_lbl.as_ptr());
         let q_lbl = to_wide("Quit");
         let _ = AppendMenuW(menu, MF_STRING, ID_QUIT, q_lbl.as_ptr());
     }

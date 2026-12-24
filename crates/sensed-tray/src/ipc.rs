@@ -191,73 +191,168 @@ pub async fn poll_state(timeout_ms: u64) -> PolledState {
     }
 }
 
-/// Strips parenthesized firmware/feature metadata from the hardware model string.
+/// Strips parenthesized firmware/feature metadata and redundant vendor prefix
+/// for clean Apple-style display (`"Flydigi APEX 6 Pro (k6)"` -> `"APEX 6 Pro"`).
 #[must_use]
 pub fn short_model_name(model: &str) -> &str {
     let trimmed = model.trim();
     if trimmed.is_empty() {
         return "Controller";
     }
-    trimmed
+    let no_meta = trimmed
         .split_once(" (")
-        .map_or(trimmed, |(prefix, _)| prefix.trim())
+        .map_or(trimmed, |(prefix, _)| prefix.trim());
+    no_meta.strip_prefix("Flydigi ").unwrap_or(no_meta).trim()
 }
 
 /// Build-time crate version displayed in tray tooltips and menu headers.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Formats a compact gamer-friendly header line (`APEX 6 Pro · Wireless · 80%`).
+/// Compact Apple-style about label (`sensed 0.2.2`).
 #[must_use]
-pub fn format_header(status: Option<&DaemonStatus>) -> String {
-    match status {
-        Some(st) if st.phase == "running" && (!st.audio_sink_ready || !st.audio_capture_alive) => {
-            format!("{} · Audio Issue", short_model_name(&st.model))
-        }
-        Some(st) if st.phase == "running" => {
-            let conn = if st.connection == "wired" {
-                "Wired"
-            } else {
-                "Wireless"
-            };
-            let bat = st.battery_percent.map_or_else(String::new, |p| {
-                let chg = match st.charging_state.as_deref() {
-                    Some("charging") => " ⚡",
-                    Some("full") => " Full",
-                    _ => "",
-                };
-                format!(" · {p}%{chg}")
-            });
-            format!("{} · {conn}{bat}", short_model_name(&st.model))
-        }
-        Some(st) => {
-            if let Some(u) = st.unsupported_devices.first() {
-                format!("Unsupported: {} ({}:{})", u.name, u.vid, u.pid)
-            } else {
-                "Waiting for controller…".to_owned()
-            }
-        }
-        None => "sensed Stopped".to_owned(),
+pub fn format_about_label() -> String {
+    format!("sensed {APP_VERSION}")
+}
+
+/// Compact battery text (`80%`, `80% ⚡`, `Full`, or `12% · Low`).
+#[must_use]
+pub fn format_battery_status(percent: Option<u8>, charging_state: Option<&str>) -> String {
+    match (percent, charging_state) {
+        (_, Some("full")) => "Full".to_owned(),
+        (Some(p), Some("charging")) => format!("{p}% ⚡"),
+        (Some(p), _) if p <= 15 => format!("{p}% · Low"),
+        (Some(p), _) => format!("{p}%"),
+        (None, Some("charging")) => "Charging ⚡".to_owned(),
+        (None, _) => String::new(),
     }
 }
 
-/// Formats the menu header line with version (`APEX 6 Pro · Wireless · 80% · v0.2.2`).
+/// Formats the primary status title (clean, calm, Apple-like).
 #[must_use]
-pub fn format_menu_header(status: Option<&DaemonStatus>) -> String {
-    format!("{} · v{APP_VERSION}", format_header(status))
+pub fn format_header(status: Option<&DaemonStatus>) -> String {
+    match status {
+        Some(st) if st.phase == "running" => short_model_name(&st.model).to_owned(),
+        Some(st) if !st.unsupported_devices.is_empty() => "Unsupported Device".to_owned(),
+        Some(_) => "No Controller".to_owned(),
+        None => "sensed Off".to_owned(),
+    }
 }
 
-/// Builds a short 2-line tooltip `(title, body)`.
+/// Formats an optional concise subtitle line (connection + battery, or alert detail).
+#[must_use]
+pub fn format_subtitle(status: Option<&DaemonStatus>) -> Option<String> {
+    let st = status?;
+    if st.phase == "running" {
+        if !st.audio_sink_ready || !st.audio_capture_alive {
+            return Some("⚠ Audio unavailable".to_owned());
+        }
+        let conn = if st.connection == "wired" {
+            "Wired"
+        } else {
+            "Wireless"
+        };
+        let bat = format_battery_status(st.battery_percent, st.charging_state.as_deref());
+        if bat.is_empty() {
+            Some(conn.to_owned())
+        } else {
+            Some(format!("{conn}  ·  {bat}"))
+        }
+    } else {
+        st.unsupported_devices
+            .first()
+            .map(|u| format!("{} ({}:{})", u.name, u.vid, u.pid))
+    }
+}
+
+/// Formats the concise menu header with a subtle leading state symbol (for platforms without row icons).
+#[cfg(windows)]
+#[must_use]
+pub fn format_symbol_header(status: Option<&DaemonStatus>) -> String {
+    let glyph = match status {
+        Some(st) if st.phase == "running" && (!st.audio_sink_ready || !st.audio_capture_alive) => {
+            "⚠"
+        }
+        Some(st) if st.phase == "running" => "●",
+        Some(st) if !st.unsupported_devices.is_empty() => "⚠",
+        _ => "○",
+    };
+    format!("{glyph}  {}", format_header(status))
+}
+
+/// Returns freedesktop icon names `(header_icon, subtitle_icon)` for KDE/Linux menus.
+#[cfg(unix)]
+#[must_use]
+pub fn menu_status_icons(status: Option<&DaemonStatus>) -> (&'static str, Option<&'static str>) {
+    match status {
+        Some(st) if st.phase == "running" => {
+            if !st.audio_sink_ready || !st.audio_capture_alive {
+                return ("input-gaming", Some("dialog-warning"));
+            }
+            let bat_icon = battery_icon_name(
+                st.battery_percent,
+                st.charging_state.as_deref(),
+                st.connection == "wired",
+            );
+            ("input-gaming", Some(bat_icon))
+        }
+        Some(st) if !st.unsupported_devices.is_empty() => ("dialog-warning", None),
+        Some(_) => ("input-gaming", None),
+        None => ("media-playback-pause", None),
+    }
+}
+
+#[cfg(unix)]
+fn battery_icon_name(
+    percent: Option<u8>,
+    charging_state: Option<&str>,
+    wired: bool,
+) -> &'static str {
+    let charging = charging_state == Some("charging");
+    let full = charging_state == Some("full");
+    if wired && percent.is_none() {
+        return "network-wired";
+    }
+    if full {
+        return "battery-100-charged";
+    }
+    match (percent, charging) {
+        (Some(0..=15), false) => "battery-caution",
+        (Some(0..=35), true) => "battery-020-charging",
+        (Some(16..=35), false) => "battery-020",
+        (Some(36..=55), false) => "battery-040",
+        (Some(36..=55), true) => "battery-040-charging",
+        (Some(56..=75), false) => "battery-060",
+        (Some(56..=75) | None, true) => "battery-060-charging",
+        (Some(76..=92), false) => "battery-080",
+        (Some(76..=92), true) => "battery-080-charging",
+        (Some(_), false) => "battery-100",
+        (Some(_), true) => "battery-100-charging",
+        (None, false) => "input-gaming",
+    }
+}
+
+/// Builds a short, calm Apple-style 2-line tooltip `(title, body)`.
 #[must_use]
 pub fn format_tooltip(state: &PolledState) -> (String, String) {
     let title = format_header(state.status.as_ref());
-    let detail = match state.status.as_ref() {
-        Some(st) if st.phase == "running" => {
-            format!("Profile: {} ({})", st.active_profile, st.profile_source)
+    let body = match state.status.as_ref() {
+        Some(st) if st.phase == "running" && (!st.audio_sink_ready || !st.audio_capture_alive) => {
+            "⚠ Audio unavailable".to_owned()
         }
-        Some(_) => "Connect or wake controller".to_owned(),
-        None => "Click to start sensed".to_owned(),
+        Some(st) if st.phase == "running" => {
+            let sub = format_subtitle(Some(st)).unwrap_or_default();
+            if st.active_profile.is_empty() || st.active_profile == "default" {
+                sub
+            } else {
+                format!("{sub}  ·  {}", st.active_profile)
+            }
+        }
+        Some(st) if !st.unsupported_devices.is_empty() => {
+            format_subtitle(Some(st)).unwrap_or_else(|| "sensed".to_owned())
+        }
+        Some(_) => "Waiting · sensed".to_owned(),
+        None => "Click to start".to_owned(),
     };
-    let body = format!("{detail} · sensed v{APP_VERSION}");
     (title, body)
 }
 
@@ -299,10 +394,12 @@ mod tests {
             profile_source: "auto".to_owned(),
             ..DaemonStatus::default()
         };
+        assert_eq!(format_header(Some(&running)), "APEX 6 Pro");
         assert_eq!(
-            format_header(Some(&running)),
-            "Flydigi APEX 6 Pro · Wireless · 80%"
+            format_subtitle(Some(&running)).as_deref(),
+            Some("Wireless  ·  80%")
         );
+        assert_eq!(format_about_label(), format!("sensed {APP_VERSION}"));
 
         let degraded = DaemonStatus {
             audio_capture_alive: false,
@@ -313,14 +410,13 @@ mod tests {
             PrimaryState::Degraded
         );
         assert_eq!(
-            format_header(Some(&degraded)),
-            "Flydigi APEX 6 Pro · Audio Issue"
+            format_subtitle(Some(&degraded)).as_deref(),
+            Some("⚠ Audio unavailable")
         );
-        assert!(format_menu_header(Some(&degraded)).contains(APP_VERSION));
-        let (_, body) = format_tooltip(&PolledState {
-            status: Some(degraded),
-            ..PolledState::default()
-        });
-        assert!(body.contains(APP_VERSION));
+        assert_eq!(format_header(None), "sensed Off");
+        assert_eq!(
+            format_header(Some(&DaemonStatus::default())),
+            "No Controller"
+        );
     }
 }

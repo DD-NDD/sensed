@@ -93,15 +93,45 @@ pub fn render_icon_pixmap_set(visual: IconVisualState) -> Vec<(i32, i32, Vec<u8>
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn render_icon_size(visual: IconVisualState, size_px: i32) -> Vec<u8> {
-    let (bg, ring, glyph_dim) = match visual.primary {
+    let (bg, bg_bot, ring, glyph_dim) = match visual.primary {
         PrimaryState::RunningWired
         | PrimaryState::RunningWireless { .. }
-        | PrimaryState::Charging { .. } => ((20.0_f32, 184.0, 128.0), (10.0, 108.0, 76.0), 1.0_f32),
-        PrimaryState::LowBattery => ((214.0, 146.0, 32.0), (132.0, 74.0, 10.0), 1.0),
-        PrimaryState::Waiting => ((240.0, 174.0, 44.0), (142.0, 94.0, 12.0), 0.78),
-        PrimaryState::Degraded => ((232.0, 96.0, 36.0), (148.0, 42.0, 12.0), 1.0),
-        PrimaryState::UnsupportedDetected => ((228.0, 150.0, 32.0), (138.0, 82.0, 12.0), 0.80),
-        PrimaryState::Stopped => ((114.0, 122.0, 136.0), (66.0, 72.0, 84.0), 0.72),
+        | PrimaryState::Charging { .. } => (
+            (52.0_f32, 212.0, 108.0),
+            (26.0, 168.0, 76.0),
+            (18.0, 128.0, 58.0),
+            1.0_f32,
+        ),
+        PrimaryState::LowBattery => (
+            (255.0, 170.0, 58.0),
+            (226.0, 120.0, 32.0),
+            (166.0, 76.0, 16.0),
+            1.0,
+        ),
+        PrimaryState::Waiting => (
+            (168.0, 174.0, 186.0),
+            (126.0, 134.0, 148.0),
+            (88.0, 96.0, 108.0),
+            0.82,
+        ),
+        PrimaryState::Degraded => (
+            (255.0, 102.0, 82.0),
+            (224.0, 62.0, 48.0),
+            (158.0, 36.0, 28.0),
+            1.0,
+        ),
+        PrimaryState::UnsupportedDetected => (
+            (255.0, 184.0, 68.0),
+            (228.0, 138.0, 34.0),
+            (164.0, 92.0, 18.0),
+            0.86,
+        ),
+        PrimaryState::Stopped => (
+            (128.0, 132.0, 142.0),
+            (94.0, 98.0, 108.0),
+            (64.0, 68.0, 78.0),
+            0.64,
+        ),
     };
 
     let size = usize::try_from(size_px.max(16)).unwrap_or(32);
@@ -120,30 +150,46 @@ pub fn render_icon_size(visual: IconVisualState, size_px: i32) -> Vec<u8> {
             let dist = (nx * nx + ny * ny).sqrt();
 
             // Outer halo (1px subtle dark contrast ring for Breeze Light/Dark panels).
-            let halo_a = ((0.94 + aa - dist) / aa).clamp(0.0, 1.0) * 0.28;
+            let halo_a = ((0.94 + aa - dist) / aa).clamp(0.0, 1.0) * 0.22;
             let disc_a = ((0.86 + aa * 0.7 - dist) / aa).clamp(0.0, 1.0);
             let mut a = halo_a.max(disc_a);
+            let grad_t = ((ny + 0.86) / 1.72).clamp(0.0, 1.0);
+            let disc_r = bg.0 + (bg_bot.0 - bg.0) * grad_t;
+            let disc_g = bg.1 + (bg_bot.1 - bg.1) * grad_t;
+            let disc_b = bg.2 + (bg_bot.2 - bg.2) * grad_t;
             let (mut r, mut g, mut b) = if disc_a > 0.01 {
-                if dist >= 0.72 { ring } else { bg }
+                if dist >= 0.73 {
+                    ring
+                } else {
+                    (disc_r, disc_g, disc_b)
+                }
             } else {
                 (20.0, 24.0, 28.0)
             };
 
             if disc_a > 0.01 {
-                // Wireless battery arc on top-right rim at >= 32 px.
+                // Sleek 270-degree Apple-style battery gauge arc on rim at >= 32 px.
                 if !small
                     && let PrimaryState::RunningWireless {
                         battery_pct: Some(pct),
                     } = visual.primary
-                    && (0.72..=0.83).contains(&dist)
+                    && (0.73..=0.84).contains(&dist)
                 {
-                    let angle = ny.atan2(nx); // -pi/2 (top) .. 0 (right)
-                    let start = -std::f32::consts::FRAC_PI_2;
-                    let span = std::f32::consts::FRAC_PI_2 * (f32::from(pct.min(100)) / 100.0);
-                    if angle >= start && angle <= start + span {
-                        r = 240.0;
-                        g = 252.0;
-                        b = 246.0;
+                    // Rotate so 0% starts at top (-pi/2) and sweeps clockwise up to 270 deg.
+                    let raw = ny.atan2(nx) + std::f32::consts::FRAC_PI_2;
+                    let cw = if raw < 0.0 {
+                        raw + std::f32::consts::TAU
+                    } else {
+                        raw
+                    };
+                    let max_sweep = 1.5 * std::f32::consts::PI;
+                    if cw <= max_sweep {
+                        let fill = max_sweep * (f32::from(pct.min(100)) / 100.0);
+                        if cw <= fill {
+                            blend(&mut r, &mut g, &mut b, (248.0, 252.0, 250.0), 0.96);
+                        } else {
+                            blend(&mut r, &mut g, &mut b, (255.0, 255.0, 255.0), 0.22);
+                        }
                     }
                 }
 
@@ -152,12 +198,12 @@ pub fn render_icon_size(visual: IconVisualState, size_px: i32) -> Vec<u8> {
                 let lg = ((nx + 0.30).powi(2) + (ny - 0.23).powi(2)).sqrt() - 0.145;
                 let rg = ((nx - 0.30).powi(2) + (ny - 0.23).powi(2)).sqrt() - 0.145;
                 let glyph_a = ((0.03 - body.min(lg).min(rg)) / aa).clamp(0.0, 1.0) * glyph_dim;
-                blend(&mut r, &mut g, &mut b, (250.0, 252.0, 255.0), glyph_a);
+                blend(&mut r, &mut g, &mut b, (252.0, 253.0, 255.0), glyph_a);
 
                 let dpad = ((nx + 0.20).powi(2) + ny.powi(2)).sqrt() - 0.085;
                 let btn = ((nx - 0.20).powi(2) + ny.powi(2)).sqrt() - 0.08;
                 let cut_a = ((0.02 - dpad.min(btn)) / aa).clamp(0.0, 1.0);
-                blend(&mut r, &mut g, &mut b, bg, cut_a);
+                blend(&mut r, &mut g, &mut b, (disc_r, disc_g, disc_b), cut_a);
 
                 // Diagonal slash for Stopped state.
                 if matches!(visual.primary, PrimaryState::Stopped) {
