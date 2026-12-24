@@ -1306,14 +1306,20 @@ pub fn attach_local_usbip(port: u16, busid: &str) -> io::Result<Option<u32>> {
     args.push("-b".to_owned());
     args.push(busid.to_owned());
 
-    let mut out = run_cmd(false, &args)?;
     #[cfg(unix)]
-    if !out.status.success()
-        && let Ok(sudo_out) = run_cmd(true, &args)
-        && sudo_out.status.success()
-    {
-        out = sudo_out;
-    }
+    let out = {
+        let first = run_cmd(false, &args)?;
+        if !first.status.success()
+            && let Ok(sudo_out) = run_cmd(true, &args)
+            && sudo_out.status.success()
+        {
+            sudo_out
+        } else {
+            first
+        }
+    };
+    #[cfg(not(unix))]
+    let out = run_cmd(false, &args)?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
@@ -1356,14 +1362,20 @@ pub fn detach_local_usbip(vhci_port: u32) -> io::Result<()> {
         }
         cmd.output()
     };
-    let mut out = run_cmd(false)?;
     #[cfg(unix)]
-    if !out.status.success()
-        && let Ok(sudo_out) = run_cmd(true)
-        && sudo_out.status.success()
-    {
-        out = sudo_out;
-    }
+    let out = {
+        let first = run_cmd(false)?;
+        if !first.status.success()
+            && let Ok(sudo_out) = run_cmd(true)
+            && sudo_out.status.success()
+        {
+            sudo_out
+        } else {
+            first
+        }
+    };
+    #[cfg(not(unix))]
+    let out = run_cmd(false)?;
     if out.status.success() {
         Ok(())
     } else {
