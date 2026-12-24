@@ -2,5 +2,7 @@
 SUBSYSTEM=="hidraw", ATTRS{idVendor}=="37d7", ATTRS{idProduct}=="2502", TAG+="uaccess"
 # Allow unprivileged creation of virtual DualSense devices
 KERNEL=="uhid", SUBSYSTEM=="misc", TAG+="uaccess", OPTIONS+="static_node=uhid"
-# Grant hidraw access strictly to sensed's virtual DualSense node
+# Grant hidraw access strictly to sensed's virtual DualSense node (UHID or USB/IP)
 SUBSYSTEM=="hidraw", KERNELS=="0003:054C:0CE6.*", ATTRS{uevent}=="*HID_PHYS=sensed/input0*", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", ATTRS{uevent}=="*HID_UNIQ=01:53:4e:45:53:02*", MODE="0660", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", ATTRS{uevent}=="*HID_UNIQ=02:53:45:4e:53:01*", MODE="0660", TAG+="uaccess"

@@ -35,29 +35,16 @@ enables and starts `sensed.service` and `sensed-tray.service`.
   - `sensed calibrate` (runs a hardware IMU VCM resonance sweep while `sensed.service` is stopped)
 
 ## Optional: Composite USB/IP Mode (`--usbip`) for True 4ch HD Haptics under Wine/Proton
-By default `sensed` uses `/dev/uhid` plus a separate PipeWire 4ch null sink (zero root setup).
-Some Wine/Proton games only stream 4-channel DualSense HD Audio Haptics when HID and USB Audio
-share one composite USB device (`054c:0ce6`).
+`./scripts/install-linux.sh` configures composite USB/IP (`vhci-hcd`, `70-sensed.rules`,
+scoped passwordless `usbip attach`/`detach`, and `sensed.service.d/usbip.conf`) automatically
+so Wine/Proton games see a single USB DualSense (`054c:0ce6`: HID + 4ch 48 kHz UAC1 Audio).
 
-1. Install `usbip`, load `vhci-hcd`, and grant user `hidraw` access to the virtual DualSense (once):
-   ```bash
-   sudo dnf install -y usbip
-   sudo modprobe vhci-hcd
-   echo 'KERNEL=="hidraw*", ATTRS{idVendor}=="054c", ATTRS{idProduct}=="0ce6", MODE="0660", TAG+="uaccess"' | \
-     sudo tee /etc/udev/rules.d/71-sensed-dualsense.rules
-   sudo udevadm control --reload-rules && sudo udevadm trigger -s hidraw
-   ```
-2. Stop the default service and launch `--usbip`, then attach from a second terminal:
-   ```bash
-   systemctl --user stop sensed.service
-   sensed daemon --usbip --config ~/.config/sensed/config.toml
-   ```
-   ```bash
-   sudo usbip attach -r 127.0.0.1 -b 1-1
-   ```
-3. `sensed` paces USB/IP isochronous OUT completions to real-time `48 kHz` (`384 B/ms`) so `vhci-hcd`
-   delivers zero-loss 4-channel HD Haptics. Stop with `Ctrl+C` and run `systemctl --user start sensed.service`
-   to return to default `/dev/uhid` mode.
+- Opt out and stay on `/dev/uhid` + PipeWire null sink:
+  ```bash
+  ./scripts/install-linux.sh --no-usbip
+  ```
+- `sensed` paces USB/IP isochronous OUT completions to real-time `48 kHz` (`384 B/ms`) so `vhci-hcd`
+  delivers zero-loss 4-channel HD Haptics.
 
 ## Game Audio Tip
 - If a game defaults to routing phone calls, GPS, or police radio to the

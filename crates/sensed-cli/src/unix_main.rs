@@ -1120,6 +1120,26 @@ impl PadBackend {
     }
 }
 
+fn acquire_instance_lock(sock_path: &Path) -> io::Result<fs::File> {
+    let lock_path = sock_path.with_extension("sock.lock");
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .open(&lock_path)?;
+    rustix::fs::flock(&file, rustix::fs::FlockOperation::NonBlockingLockExclusive).map_err(
+        |_| {
+            io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "Another sensed daemon is already running (stop it first before launching a new instance).",
+            )
+        },
+    )?;
+    Ok(file)
+}
+
 #[allow(clippy::too_many_lines)]
 fn run_daemon(
     config_path: &Path,
@@ -1142,6 +1162,7 @@ fn run_daemon(
             .create(parent)?;
         fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
     }
+    let _instance_lock = acquire_instance_lock(&sock_path)?;
     let _ = fs::remove_file(&sock_path);
     let listener = UnixListener::bind(&sock_path)?;
     fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
@@ -2391,6 +2412,20 @@ mod tests {
         assert_eq!(parsed["schema"], 1);
         assert_eq!(parsed["phase"], "waiting");
         assert_eq!(parsed["active_profile"], "default");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn instance_lock_rejects_second_daemon_until_released() {
+        let dir = std::env::temp_dir().join(format!("sensed-lock-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create lock dir");
+        let sock = dir.join("control.sock");
+        let first = acquire_instance_lock(&sock).expect("first lock succeeds");
+        let err = acquire_instance_lock(&sock).expect_err("second lock must fail");
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        drop(first);
+        let _second = acquire_instance_lock(&sock).expect("lock succeeds after drop");
         let _ = fs::remove_dir_all(&dir);
     }
 }

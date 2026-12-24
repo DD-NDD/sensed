@@ -1279,17 +1279,41 @@ pub fn attach_local_usbip(port: u16, busid: &str) -> io::Result<Option<u32>> {
             "usbip.exe not found (install usbip-win2 first)",
         )
     })?;
-    let mut cmd = Command::new(exe);
+    let run_cmd = |use_sudo: bool, args: &[String]| -> io::Result<std::process::Output> {
+        let mut cmd = if use_sudo {
+            let mut c = Command::new("sudo");
+            c.arg("-n").arg(&exe);
+            c
+        } else {
+            Command::new(&exe)
+        };
+        cmd.args(args);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.output()
+    };
+    let mut args = Vec::new();
     if port != USBIP_DEFAULT_PORT {
-        cmd.args(["--tcp-port", &port.to_string()]);
+        args.push("--tcp-port".to_owned());
+        args.push(port.to_string());
     }
-    cmd.args(["attach", "-r", "127.0.0.1", "-b", busid]);
-    #[cfg(windows)]
+    args.push("attach".to_owned());
+    args.push("-r".to_owned());
+    args.push("127.0.0.1".to_owned());
+    args.push("-b".to_owned());
+    args.push(busid.to_owned());
+
+    let mut out = run_cmd(false, &args)?;
+    #[cfg(unix)]
+    if !out.status.success()
+        && let Ok(sudo_out) = run_cmd(true, &args)
+        && sudo_out.status.success()
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        out = sudo_out;
     }
-    let out = cmd.output()?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     if out.status.success() {
@@ -1315,14 +1339,31 @@ pub fn attach_local_usbip(port: u16, busid: &str) -> io::Result<Option<u32>> {
 pub fn detach_local_usbip(vhci_port: u32) -> io::Result<()> {
     let exe = find_usbip_exe()
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "usbip.exe not found"))?;
-    let mut cmd = Command::new(exe);
-    cmd.args(["detach", "-p", &vhci_port.to_string()]);
-    #[cfg(windows)]
+    let port_str = vhci_port.to_string();
+    let run_cmd = |use_sudo: bool| -> io::Result<std::process::Output> {
+        let mut cmd = if use_sudo {
+            let mut c = Command::new("sudo");
+            c.arg("-n").arg(&exe);
+            c
+        } else {
+            Command::new(&exe)
+        };
+        cmd.args(["detach", "-p", &port_str]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        }
+        cmd.output()
+    };
+    let mut out = run_cmd(false)?;
+    #[cfg(unix)]
+    if !out.status.success()
+        && let Ok(sudo_out) = run_cmd(true)
+        && sudo_out.status.success()
     {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        out = sudo_out;
     }
-    let out = cmd.output()?;
     if out.status.success() {
         Ok(())
     } else {
